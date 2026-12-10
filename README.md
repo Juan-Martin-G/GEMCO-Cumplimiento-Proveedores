@@ -8,6 +8,7 @@ Panel web que muestra el cumplimiento de proveedores de GEMCO (facturación + ba
 
 - **Sitio estático** (HTML, JS y Chart.js) en `docs/`, servido por GitHub Pages desde `main` y la carpeta `/docs`. No hay servidor ni Python corriendo en vivo.
 - **Datos precalculados:** `generar_datos.py` lee el Excel desde `data/raw/`, recalcula y valida cada fila de las BBDD, aplica la lógica de negocio, concilia contra las hojas de marca, compara contra la versión anterior y deja el resultado en `docs/datos/` (un JSON por año y por año fiscal, más un índice). El navegador solo lee esos JSON y dibuja.
+- **Vistas internas:** las pestañas **Conciliación**, **Cambios vs versión anterior** y **Cómo se calcula** no aparecen en el panel. Para revisarlas al actualizar, agrega `?vista=interna` a la URL (`…/panel.html?vista=interna`). Sin ese parámetro el panel quita del documento esas pestañas, sus secciones, el link de conciliación de la cabecera y el banner de conciliación. Sus datos se siguen generando y publicando en `index.json`, y `generar_datos.py` sigue conciliando, validando y armando el reporte de cambios igual, y falla si algo no cuadra. Es solo presentación: no es una restricción de acceso.
 - **Login:** `docs/index.html` pide un correo autorizado y un código de 6 dígitos enviado con EmailJS. `docs/panel.html` revisa la sesión al cargar y, si no existe, redirige al login.
 - **El Excel nunca se sube:** `.gitignore` excluye `data/raw/*.xlsx` y cualquier `.xlsx`, `.xls` o `.csv` del repo, incluidas las subcarpetas.
 
@@ -15,7 +16,7 @@ Panel web que muestra el cumplimiento de proveedores de GEMCO (facturación + ba
 docs/
   index.html               login (correo autorizado + código EmailJS)
   login.js                 configuración de EmailJS, autorizados y flujo del login
-  panel.html               panel (Resumen, Ficha, Conciliación, Cambios vs versión anterior, Cómo se calcula)
+  panel.html               panel (Resumen y Ficha; con ?vista=interna también Conciliación, Cambios vs versión anterior y Cómo se calcula)
   app.js                   interfaz del panel; lee docs/datos/ a medida que se necesita
   styles.css               estilos, modo claro/oscuro, responsive
   datos/                   datos precalculados (los genera generar_datos.py; se borran y reescriben completos)
@@ -95,9 +96,9 @@ El script busca la hoja por **nombre exacto** (sin trim) y valida sus encabezado
 ### Selector de año
 
 - **Años:** se detectan solos (años con facturas, BO u hojas). El selector de la cabecera los lista y por defecto abre el año de la fecha de corte más reciente. El año elegido queda en la URL (`?anio=2025`) y en `localStorage` (`cumpl_anio`); un año que no existe se ignora.
-- **Alcance:** aplica a Resumen y Ficha (KPIs, gráficos, tablas de BO y facturas, categorías y Vista Excel). La pestaña Cambios no depende del año. En la ficha, *Año fiscal USA* ofrece los años fiscales disponibles, desde el primero completo dentro de la base hasta el en curso; por defecto, el que termina en el año elegido.
+- **Alcance:** aplica a Resumen y Ficha (KPIs, gráficos, tablas de BO y facturas, categorías y Vista Excel). Las vistas internas (Conciliación y Cambios) no dependen del año. `?vista=interna` se conserva junto a `?anio=`. En la ficha, *Año fiscal USA* ofrece los años fiscales disponibles, desde el primero completo dentro de la base hasta el en curso; por defecto, el que termina en el año elegido.
 - **Años con y sin hoja:** si el Excel tiene hoja de ese año para la marca, se concilia celda por celda. Si no, el bloque se calcula con la misma lógica y se rotula "Calculada por la app (sin hoja de referencia en el Excel)", sin forecast ("—"). Las marcas sin facturas ni BO en un año no aparecen en ese año.
-- **Backorder de años anteriores:** el BO de un período es el de las OC de ese período que **siguen pendientes hoy** (la base solo tiene el BO actual). Para años anteriores al corte el panel lo avisa.
+- **Backorder de años anteriores:** el BO de un período es el de las OC de ese período que **siguen pendientes hoy** (la base solo tiene el BO actual). El panel no muestra un aviso por esto; está explicado en *Cómo se calcula* (vista interna).
 - **Carga diferida:** el panel baja `index.json` y solo el archivo del año o año fiscal que se está viendo.
 - **Forecast vacío o 0** = sin forecast: se muestra "—", nunca 0 %. Si los 3 meses de un trimestre están vacíos y el trimestre tiene valor, cada mes recibe trimestre/3, marcado como *derivado*.
 - **Categorías:** facturación por "Categoria" y BO por "Grupo". Las estándar son Equipos, Repuestos, Accesorios y Consumibles. Cualquier otro valor va a **Sin categoría**, que se muestra y no se descarta.
@@ -125,7 +126,7 @@ Para cada fila con datos de `BBDD Facturacion` y `BBDD BO abiertas`, el script r
 
 - **Categorías (estricto):** la facturación del año de corte y del año fiscal en curso, y el BO pendiente de esos meses, debe estar en Equipos, Repuestos, Accesorios o Consumibles. Las filas que no cumplen se listan con fila, marca, fecha, folio u OC, producto, descripción y monto. Es error por defecto, o advertencia con `--permitir-sin-categoria` (o si el monto es 0).
 - **Categorías (años anteriores):** solo aviso, separado por causa: "folio no está en el Diccionario", "categoría vacía en el Diccionario" o "categoría no estándar" (por ejemplo "Implantes"). Esas filas van a **Sin categoría**.
-- **Control de cuadre:** por marca, la suma de los años del panel debe ser igual al total de la base, en facturación y en BO pendiente. Si no cuadra, bloquea. La tabla se ve en la pestaña Conciliación.
+- **Control de cuadre:** por marca, la suma de los años del panel debe ser igual al total de la base, en facturación y en BO pendiente. Si no cuadra, bloquea. La tabla se ve en la pestaña Conciliación (`?vista=interna`).
 - **Avisos de la exportación** (no bloquean): forecast idéntico celda por celda entre dos períodos de la misma marca; línea de BO pendiente de una marca con hoja sin "Referencia"; fecha máxima del BO más de 30 días antes que la de facturación (exportación posiblemente cortada); mismo folio del mismo proveedor registrado más de una vez (se suman todos).
 - **Monedas:** cada documento debe estar en la moneda de reporte de su marca o tener un tipo de cambio definido. Si no, es error. Ejemplo real: Steelco tiene una línea en CLP (OC 1588/26), que hoy se convierte con `CLP>EUR`.
 - **Parametros Moneda:** todos los tipos de cambio deben ser numéricos. Un TC guardado como texto es error, con la celda indicada.
@@ -140,7 +141,7 @@ Para cada fila con datos de `BBDD Facturacion` y `BBDD BO abiertas`, el script r
 - **Celdas comparadas:** 253 por bloque con hoja. Con el archivo 20261209 son 19 bloques (12 de 2026, 4 de 2025 y 3 fiscales Jul-25 – Jun-26): 4.807 celdas. Los períodos sin hoja se listan aparte como calculados por la app.
 - **Forecast mensual:** se compara contra la celda del Excel. Un mes derivado (trimestre/3) es una celda vacía en el Excel.
 
-La tolerancia es 0,01 en montos y 0,0001 en %. Si una celda no cuadra, el script falla e indica la hoja y la celda exactas. La pestaña **Conciliación** del panel muestra el conteo por bloque y la tabla resumen. Una estructura de hoja inesperada o fechas inválidas también bloquean la publicación.
+La tolerancia es 0,01 en montos y 0,0001 en %. Si una celda no cuadra, el script falla e indica la hoja y la celda exactas. La pestaña **Conciliación** del panel (`?vista=interna`) muestra el conteo por bloque y la tabla resumen. Una estructura de hoja inesperada o fechas inválidas también bloquean la publicación.
 
 ### Vista Excel en la ficha
 
@@ -169,7 +170,7 @@ Cada diferencia se explica con los documentos que la causan: folios agregados, e
 
 - **Tipo de cambio:** un cambio de tipo de cambio, o la incorporación de una marca a `Parametros Moneda`, cambia montos sin que cambien los documentos. Se reporta como causa aparte.
 - **Reporte detallado:** queda en `reportes/cambios_<anterior>_a_<actual>.md`, que no se sube.
-- **En el JSON:** solo va un resumen por marca y mes, sin OC, productos ni precios, para la pestaña **Cambios vs versión anterior** del panel.
+- **En el JSON:** solo va un resumen por marca y mes, sin OC, productos ni precios, para la pestaña **Cambios vs versión anterior** del panel (`?vista=interna`).
 
 ## Control de acceso
 

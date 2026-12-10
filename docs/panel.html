@@ -24,9 +24,10 @@
       <nav id="tabs" class="tabs" role="tablist" aria-label="Vistas" hidden>
         <button type="button" role="tab" data-ir="resumen" aria-selected="true">Resumen</button>
         <button type="button" role="tab" data-ir="ficha" aria-selected="false">Ficha por marca</button>
-        <button type="button" role="tab" data-ir="conciliacion" aria-selected="false">Conciliación</button>
-        <button type="button" role="tab" data-ir="cambios" aria-selected="false">Cambios vs versión anterior</button>
-        <button type="button" role="tab" data-ir="metodo" aria-selected="false">Cómo se calcula</button>
+        <!-- Pestañas internas: solo con ?vista=interna en la URL; sin él, app.js las quita del documento. -->
+        <button type="button" role="tab" data-ir="conciliacion" data-interna aria-selected="false" hidden>Conciliación</button>
+        <button type="button" role="tab" data-ir="cambios" data-interna aria-selected="false" hidden>Cambios vs versión anterior</button>
+        <button type="button" role="tab" data-ir="metodo" data-interna aria-selected="false" hidden>Cómo se calcula</button>
       </nav>
       <div class="acciones">
         <label class="sel-anio" id="sel-anio-wrap" hidden><span>Año</span><select id="sel-anio" aria-label="Año de los datos"></select></label>
@@ -49,10 +50,10 @@
 
       <section id="vista-resumen" class="vista"></section>
       <section id="vista-ficha" class="vista" hidden></section>
-      <section id="vista-conciliacion" class="vista" hidden></section>
-      <section id="vista-cambios" class="vista" hidden></section>
+      <section id="vista-conciliacion" class="vista" data-interna hidden></section>
+      <section id="vista-cambios" class="vista" data-interna hidden></section>
 
-      <section id="vista-metodo" class="vista" hidden>
+      <section id="vista-metodo" class="vista" data-interna hidden>
         <div class="encabezado-vista"><div>
           <h1>Cómo se calcula</h1>
           <p class="sub">Cada métrica replica una fórmula del Excel, salvo el cumplimiento YTD, que es nuevo. Los cálculos los hace <code>generar_datos.py</code> a partir del Excel y el panel solo los muestra. El selector <strong>Año</strong> de la cabecera cambia el año del Resumen y de la Ficha (también se puede abrir con <code>?anio=2025</code> en la dirección); Conciliación y Cambios no dependen del año.</p>

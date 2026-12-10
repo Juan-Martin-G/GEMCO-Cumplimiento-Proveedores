@@ -140,6 +140,9 @@ const Datos = (() => {
 
 const UI = (() => {
   let modelo = null;
+  // ?vista=interna habilita las pestañas de revisión (Conciliación, Cambios, Cómo se calcula).
+  const VISTA_INTERNA = (() => { try { return new URLSearchParams(location.search).get('vista') === 'interna'; } catch (e) { return false; } })();
+  const VISTAS_INTERNAS = ['conciliacion', 'cambios', 'metodo'];
   const estado = {
     vista: 'resumen', anio: null, marca: null,        // marca = clave (A1 normalizado)
     modo: 'calendario', fiscal: null,                 // ficha: año calendario o fiscal (id "2025-2026")
@@ -196,9 +199,6 @@ const UI = (() => {
   const etiquetaOrigen = b => (b.hoja
     ? `<span class="tag tag-hoja" data-tip="${esc(`Conciliada celda a celda contra la hoja "${b.hoja.trim()}" del Excel`)}">hoja ${esc(b.hoja.trim())}</span>`
     : `<span class="tag tag-app" data-tip="${esc(modelo.textos.rotuloApp)}">calculada por la app</span>`);
-  // Aviso de BO de años anteriores (el BO es el pendiente HOY de las OC de ese período).
-  const avisoBO = periodo => (periodo && periodo.avisoBO
-    ? `<p class="aviso-bo" role="note"><span aria-hidden="true">ⓘ</span> ${esc(periodo.avisoBO)}</p>` : '');
   const infoAnio = a => modelo.anios.find(x => x.anio === a);
   const archivoAnio = a => (infoAnio(a) || {}).archivo;
   const infoFiscal = id => modelo.fiscales.find(f => f.id === id);
@@ -375,10 +375,10 @@ const UI = (() => {
       <div class="meta-item"><span class="meta-k">Generado</span><span class="meta-v">${m.generado ? `${fmtFecha(m.generado)} ${pad(m.generado.getHours())}:${pad(m.generado.getMinutes())}` : '—'}</span></div>
       <div class="meta-item"><span class="meta-k">Facturación</span><span class="meta-v">hoja <code>"${esc(m.fact.nombre)}"</code> · ${nf0.format(m.fact.filas)} filas · corte <strong>${fmtFecha(m.fact.corte)}</strong></span></div>
       <div class="meta-item"><span class="meta-k">Backorder</span><span class="meta-v">hoja <code>"${esc(m.bo.nombre)}"</code> · ${nf0.format(m.bo.filas)} filas · corte <strong>${fmtFecha(m.bo.corte)}</strong></span></div>
-      <div class="meta-item"><span class="meta-k">Conciliación</span><span class="meta-v"><button type="button" class="link" data-ir="conciliacion">${m.resumen.diferencias ? `✕ ${nf0.format(m.resumen.diferencias)} diferencias` : `✔ ${nf0.format(m.resumen.ok)}/${nf0.format(m.resumen.comparaciones)} cuadran`}</button></span></div>`;
+      ${VISTA_INTERNA ? `<div class="meta-item"><span class="meta-k">Conciliación</span><span class="meta-v"><button type="button" class="link" data-ir="conciliacion">${m.resumen.diferencias ? `✕ ${nf0.format(m.resumen.diferencias)} diferencias` : `✔ ${nf0.format(m.resumen.ok)}/${nf0.format(m.resumen.comparaciones)} cuadran`}</button></span></div>` : ''}`;
     const r = m.resumen;
     const banner = $('#banner');
-    if (r.diferencias || r.errores) {
+    if (VISTA_INTERNA && (r.diferencias || r.errores)) {
       const partes = [];
       if (r.diferencias) partes.push(`${r.diferencias} ${r.diferencias === 1 ? 'valor no cuadra' : 'valores no cuadran'} con el Excel`);
       if (r.errores) partes.push(`${r.errores} ${r.errores === 1 ? 'error' : 'errores'} de datos`);
@@ -397,6 +397,7 @@ const UI = (() => {
     });
   }
   function irA(vista) {
+    if (VISTAS_INTERNAS.includes(vista) && !VISTA_INTERNA) vista = 'resumen';
     estado.vista = vista;
     $$('#tabs [role=tab]').forEach(b => b.setAttribute('aria-selected', String(b.dataset.ir === vista)));
     $$('.vista').forEach(v => { v.hidden = v.id !== `vista-${vista}`; });
@@ -544,7 +545,6 @@ const UI = (() => {
             ${ia.sinMovimientos.length ? ` Sin facturas ni BO en ${esc(anio)}: ${esc(ia.sinMovimientos.join(', '))}.` : ''}</p>
         </div>
       </div>
-      ${avisoBO(periodo)}
       <div class="stats">
         <div class="stat"><span class="stat-v">${total}</span><span class="stat-k">marcas con datos</span></div>
         <div class="stat"><span class="stat-v">${conFc.length}</span><span class="stat-k">con forecast</span></div>
@@ -708,7 +708,6 @@ const UI = (() => {
           <p class="sub">${esc(b.titulo)} · ${b.hoja ? `hoja <code>"${esc(b.hoja)}"</code>${b.tipo === 'fiscal' ? ` · columnas ${Util.colLetra(b.c0)}–${Util.colLetra(b.c0 + 17)}` : ''}` : `<strong>${esc(modelo.textos.rotuloApp)}</strong>`}${c.tieneForecast ? '' : b.forecastPendiente ? ' · <strong>forecast pendiente</strong>' : ' · <strong>sin forecast</strong>: solo Facturación y BO'}</p>
         </div>
       </div>
-      ${avisoBO(periodo)}
       ${renderVistaExcel(marca, b, c)}
       <div class="kpis">
         ${kpi('Facturación', monto(c.total.fact), origen(marca, b, 'fact'))}
@@ -1271,9 +1270,17 @@ const UI = (() => {
     $('#metodo-moneda').textContent = `Hoy en "${modelo.hojas.moneda}": ${marcasMon || '—'}. Pares: ${pares || '—'}.`;
   }
 
+  // Vistas internas (Conciliación, Cambios, Cómo se calcula): solo con ?vista=interna en la URL.
+  // Sin el parámetro se quitan del documento, así que no queda pestaña, link ni sección.
+  function initVistasInternas() {
+    if (VISTA_INTERNA) $$('[data-interna]').forEach(el => { if (el.matches('[role=tab]')) el.hidden = false; });
+    else $$('[data-interna]').forEach(el => el.remove());
+  }
+
   function init() {
     initTema();
     initTooltips();
+    initVistasInternas();
     cargarDatos();
     initTabs();
   }

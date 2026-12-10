@@ -65,8 +65,6 @@ CARPETA_DATOS = Path("docs/datos")          # index.json + <año>.json + fiscal_
 PATRON_ARCHIVO = re.compile(r"^(\d{8}).*\.xlsx$")
 
 # Textos del panel por año
-AVISO_BO_ANIO_ANTERIOR = "El backorder corresponde a OC de este año que siguen pendientes hoy, no al BO que existía en ese momento."
-AVISO_BO_FISCAL_ANTERIOR = "El backorder corresponde a OC de este año fiscal que siguen pendientes hoy, no al BO que existía en ese momento."
 ROTULO_APP = "Calculada por la app (sin hoja de referencia en el Excel)"
 
 # Validaciones de la exportación
@@ -1655,7 +1653,6 @@ def serializar(res: dict, incluir_detalle: bool = INCLUIR_DETALLE, cambios: dict
         nombre = f"{anio}.json"
         archivos[nombre] = {"tipo": "calendario", "anio": anio, "titulo": f"Año calendario {anio}",
                             "esCorte": anio == res["anio_corte"], "forecastPendiente": anio in FORECAST_PENDIENTE,
-                            "avisoBO": AVISO_BO_ANIO_ANTERIOR if res["anio_corte"] and anio < res["anio_corte"] else None,
                             "marcas": marcas}
         claves = {x["clave"] for x in marcas}
         anios.append({"anio": anio, "archivo": nombre, "esCorte": anio == res["anio_corte"],
@@ -1674,7 +1671,7 @@ def serializar(res: dict, incluir_detalle: bool = INCLUIR_DETALLE, cambios: dict
         en_curso = ini_idx <= corte_idx <= fin_idx
         archivos[nombre] = {"tipo": "fiscal", "id": fid[4:], "titulo": b0["titulo"], "ini": {"anio": ini["anio"], "mes": ini["mes"]},
                             "fin": {"anio": fin["anio"], "mes": fin["mes"]}, "enCurso": en_curso, "forecastPendiente": False,
-                            "avisoBO": AVISO_BO_FISCAL_ANTERIOR if fin_idx < corte_idx else None, "marcas": marcas}
+                            "marcas": marcas}
         fiscales.append({"id": fid[4:], "archivo": nombre, "titulo": b0["titulo"],
                          "etiqueta": f'{mes_corto(ini["anio"], ini["mes"])} – {mes_corto(fin["anio"], fin["mes"])}',
                          "ini": {"anio": ini["anio"], "mes": ini["mes"]}, "fin": {"anio": fin["anio"], "mes": fin["mes"]},
@@ -1707,7 +1704,7 @@ def serializar(res: dict, incluir_detalle: bool = INCLUIR_DETALLE, cambios: dict
             "anioCorte": res["anio_corte"],
             "anioDefecto": res["anio_corte"],
             "forecastPendiente": sorted(FORECAST_PENDIENTE),
-            "textos": {"avisoBO": AVISO_BO_ANIO_ANTERIOR, "avisoBOFiscal": AVISO_BO_FISCAL_ANTERIOR, "rotuloApp": ROTULO_APP},
+            "textos": {"rotuloApp": ROTULO_APP},
             "tolerancia": {"monto": TOLERANCIA_MONTO, "pct": TOLERANCIA_PCT},
             "categorias": CATEGORIAS, "sinCategoria": SIN_CATEGORIA,
         },

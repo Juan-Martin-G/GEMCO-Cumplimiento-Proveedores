@@ -315,16 +315,6 @@ def test_anio_sin_forecast_muestra_guion(datos):
     assert fc["ok"] and fc["oculto"] and fc["excel"] is None and fc["app"] is None
 
 
-def test_anio_anterior_muestra_aviso_bo(datos):
-    texto = "El backorder corresponde a OC de este año que siguen pendientes hoy, no al BO que existía en ese momento."
-    assert gd.AVISO_BO_ANIO_ANTERIOR == texto
-    for a in (2023, 2024, 2025):
-        assert periodo(datos, f"{a}.json")["avisoBO"] == texto
-    assert periodo(datos, "2026.json")["avisoBO"] is None
-    assert periodo(datos, "fiscal_2025-2026.json")["avisoBO"] == gd.AVISO_BO_FISCAL_ANTERIOR
-    assert periodo(datos, "fiscal_2026-2027.json")["avisoBO"] is None          # año fiscal en curso
-
-
 def test_json_de_cada_anio_solo_contiene_ese_anio(datos):
     for a in datos["index"]["anios"]:
         p = periodo(datos, a["archivo"])
@@ -744,7 +734,6 @@ def test_sintetico_anios_con_y_sin_hoja_y_categorias_por_anio(tmp_path):
     assert all(c["ok"] for c in res["cuadre"]) and res["cuadre"][0]["sumaFact"] == 157
     d = gd.serializar(res)
     assert d["archivos"]["2024.json"]["marcas"][0]["bloque"]["rotulo"] == gd.ROTULO_APP
-    assert d["archivos"]["2024.json"]["avisoBO"] == gd.AVISO_BO_ANIO_ANTERIOR
     assert d["archivos"]["2026.json"]["marcas"][0]["bloque"]["hoja"] == "MarcaX"
 
 
@@ -805,6 +794,9 @@ def test_json_publicado_es_valido_y_conciliado():
     archivos = [a["archivo"] for a in idx["anios"]] + [f["archivo"] for f in idx["fiscales"]]
     assert sorted(p.name for p in carpeta.glob("*.json")) == sorted(archivos + ["index.json"])
     assert not (RAIZ / "docs" / "datos_cumplimiento.json").exists()            # el JSON único anterior ya no se usa
+    for nombre in archivos + ["index.json"]:                                    # el aviso de BO de años anteriores se eliminó
+        texto = (carpeta / nombre).read_text(encoding="utf-8")
+        assert "avisoBO" not in texto and "siguen pendientes hoy" not in texto
     for a in idx["anios"]:
         p = json.loads((carpeta / a["archivo"]).read_text(encoding="utf-8"))
         assert p["anio"] == a["anio"]
