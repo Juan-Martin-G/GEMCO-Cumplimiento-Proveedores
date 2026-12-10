@@ -97,7 +97,7 @@ El script busca la hoja por **nombre exacto** (sin trim) y valida sus encabezado
 
 - **Años:** se detectan solos (años con facturas, BO u hojas). El selector de la cabecera los lista y por defecto abre el año de la fecha de corte más reciente. El año elegido queda en la URL (`?anio=2025`) y en `localStorage` (`cumpl_anio`); un año que no existe se ignora.
 - **Alcance:** aplica a Resumen y Ficha (KPIs, gráficos, tablas de BO y facturas, categorías y Vista Excel). Las vistas internas (Conciliación y Cambios) no dependen del año. `?vista=interna` se conserva junto a `?anio=`. En la ficha, *Año fiscal USA* ofrece los años fiscales disponibles, desde el primero completo dentro de la base hasta el en curso; por defecto, el que termina en el año elegido.
-- **Años con y sin hoja:** si el Excel tiene hoja de ese año para la marca, se concilia celda por celda. Si no, el bloque se calcula con la misma lógica y se rotula "Calculada por la app (sin hoja de referencia en el Excel)", sin forecast ("—"). Las marcas sin facturas ni BO en un año no aparecen en ese año.
+- **Años con y sin hoja:** si el Excel tiene hoja de ese año para la marca, se concilia celda por celda. Si no, el bloque se calcula con la misma lógica, sin forecast ("—"). **El panel no muestra esta distinción:** en Resumen y Ficha (textos, etiquetas, tooltips, Vista Excel y selectores de año calendario y fiscal) un período con hoja y uno calculado por la app se ven igual. Solo se ve en Conciliación (`?vista=interna`). Las marcas sin facturas ni BO en un año no aparecen en ese año.
 - **Backorder de años anteriores:** el BO de un período es el de las OC de ese período que **siguen pendientes hoy** (la base solo tiene el BO actual). El panel no muestra un aviso por esto; está explicado en *Cómo se calcula* (vista interna).
 - **Carga diferida:** el panel baja `index.json` y solo el archivo del año o año fiscal que se está viendo.
 - **Forecast vacío o 0** = sin forecast: se muestra "—", nunca 0 %. Si los 3 meses de un trimestre están vacíos y el trimestre tiene valor, cada mes recibe trimestre/3, marcado como *derivado*.
@@ -145,9 +145,10 @@ La tolerancia es 0,01 en montos y 0,0001 en %. Si una celda no cuadra, el script
 
 ### Vista Excel en la ficha
 
-La ficha de cada marca empieza con la tabla **"Vista Excel: hoja <nombre>"**, que replica la hoja de marca: bloque principal, BO por categoría y facturación por categoría, con meses, trimestres, total y % de participación. Usa los mismos valores ya conciliados y responde al selector *Año calendario / Año fiscal USA*.
+La ficha de cada marca empieza con la tabla **"Vista Excel"**, con solo el título del período debajo (por ejemplo "Año fiscal USA (Jul-24 – Jun-25)"). Replica el formato de la hoja de marca: bloque principal, BO por categoría y facturación por categoría, con meses, trimestres, total y % de participación. Responde al selector *Año calendario / Año fiscal USA*.
 
-- **Tooltips:** cada celda tiene un tooltip con su origen, por ejemplo `Steelco!F4 · Σ BBDD BO abiertas 'Total moneda marca' | Marca=Steelco, Año OC=2026, Mes=abril`.
+- **Tooltips:** cada celda explica su cálculo con la fila del formato, sin nombrar una hoja concreta, por ejemplo `Fila 4 · Abr · Σ BBDD BO abiertas 'Total moneda marca' | Marca=Steelco, Año OC=2026, Mes=abril`.
+- **Sin forecast:** la fila Forecast muestra "—" en todas las celdas (meses, trimestres y total) y el cumplimiento "—".
 - **Formato:**
   - trimestres sombreados y Total en negrita;
   - Cumplimiento con el semáforo; sin forecast muestra "—";
