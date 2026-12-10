@@ -54,6 +54,12 @@ from openpyxl.utils.datetime import from_excel
 # Cuando se cargue el forecast real de un año, basta con sacarlo de aquí.
 FORECAST_PENDIENTE = {2025}
 
+# Años con las categorías de facturación completas en el Diccionario. En "Comparar años" (Resumen)
+# el desglose por categoría solo se muestra si los dos años comparados están aquí; si aun así
+# quedan filas sin categoría, se ven como "Sin categoría". El año de corte se agrega siempre
+# (sus categorías se validan de forma estricta). Hoy 2023 y 2024 están sin categorizar.
+ANIOS_CON_CATEGORIAS = {2025, 2026}
+
 # False → el JSON no incluye las tablas de BO abiertas ni de facturas
 # (ni OC, ni productos, ni precios): solo agregados. El panel oculta esas tablas.
 INCLUIR_DETALLE = True
@@ -1622,6 +1628,24 @@ def _serializar_bloque(b: dict) -> dict:
             "celdas": {"n": len(celdas), "ok": sum(1 for i in celdas if i["ok"])} if b["ws"] is not None else None}
 
 
+def compras_anio(filas_f: list[dict], corte_f) -> dict:
+    """Compras (facturación) de una marca en un año calendario, para "Comparar años": total, por mes y por
+    categoría, del año completo ("anual") y desde el 1-ene hasta el mismo día y mes de la fecha de corte de
+    facturación ("alCorte"). Solo agregados: sin folios, OC ni documentos."""
+    tope = (corte_f.month, corte_f.day) if corte_f else (12, 31)
+
+    def agregar(filas):
+        meses, cat = [0.0] * 12, vacio_cat()
+        for r in filas:
+            meses[r["fecha"].month - 1] += r["total"]
+            cat[r["cat"]] += r["total"]
+        meses = [round(x, 6) for x in meses]
+        return {"total": round(sum(meses), 6), "meses": meses, "cat": {k: round(v, 6) for k, v in cat.items()}}
+
+    return {"anual": agregar(filas_f),
+            "alCorte": agregar([r for r in filas_f if (r["fecha"].month, r["fecha"].day) <= tope])}
+
+
 def _marca_periodo(m: dict, b: dict, incluir_detalle: bool) -> dict:
     salida = {"clave": m["clave"], "nombre": m["nombre"], "moneda": m["moneda"], "hojas": m["hojas"],
               "tieneFiscal": m["tieneFiscal"], "bloque": _serializar_bloque(b)}
@@ -1649,7 +1673,13 @@ def serializar(res: dict, incluir_detalle: bool = INCLUIR_DETALLE, cambios: dict
 
     archivos, anios, fiscales = {}, [], []
     for anio in res["anios"]:
-        marcas = [_marca_periodo(m, b, incluir_detalle) for m in res["marcas"] for b in m["bloques"] if b["id"] == f"cal-{anio}"]
+        marcas = []
+        for m in res["marcas"]:
+            for b in m["bloques"]:
+                if b["id"] == f"cal-{anio}":
+                    mp = _marca_periodo(m, b, incluir_detalle)
+                    mp["compras"] = compras_anio(b["calc"]["filasF"], res["corte_f"])
+                    marcas.append(mp)
         nombre = f"{anio}.json"
         archivos[nombre] = {"tipo": "calendario", "anio": anio, "titulo": f"Año calendario {anio}",
                             "esCorte": anio == res["anio_corte"], "forecastPendiente": anio in FORECAST_PENDIENTE,
@@ -1707,6 +1737,12 @@ def serializar(res: dict, incluir_detalle: bool = INCLUIR_DETALLE, cambios: dict
             "textos": {"rotuloApp": ROTULO_APP},
             "tolerancia": {"monto": TOLERANCIA_MONTO, "pct": TOLERANCIA_PCT},
             "categorias": CATEGORIAS, "sinCategoria": SIN_CATEGORIA,
+            # "Comparar años": compras hasta el mismo día y mes de la fecha de corte de facturación.
+            "compras": {
+                "corte": fecha_txt(res["corte_f"]),
+                "anioIncompleto": res["corte_f"].year if res["corte_f"] and (res["corte_f"].month, res["corte_f"].day) != (12, 31) else None,
+                "aniosConCategorias": sorted(a for a in res["anios"] if a in ANIOS_CON_CATEGORIAS or a == res["anio_corte"]),
+            },
         },
         "resumen": res["resumen"],
         "problemas": problemas,

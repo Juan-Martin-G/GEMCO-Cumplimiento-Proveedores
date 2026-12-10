@@ -89,6 +89,7 @@ const Datos = (() => {
       marcas: j.marcas,
       conciliacion: j.conciliacion,
       cuadre: j.cuadre,
+      compras: m.compras ? { ...m.compras, corte: Util.fecha(m.compras.corte) } : null,
     };
   }
 
@@ -133,6 +134,70 @@ const Datos = (() => {
   return { cargar, adaptar, cargarPeriodo };
 })();
 
+/* ===================================================================== */
+/*  Comparar años (Resumen): compras = facturación, por marca y moneda    */
+/* ===================================================================== */
+// Lógica pura (sin DOM), probada también con Node desde tests/. Nunca suma montos entre marcas.
+const Comparar = (() => {
+  const EPS = 0.005;
+  // ¿Se compara hasta el mismo día y mes del corte? Solo con "Mismo período" activo y si uno de los dos años está incompleto.
+  const usaCorte = (info, anioA, anioB, mismo) => !!(mismo && info && info.anioIncompleto
+    && (anioA === info.anioIncompleto || anioB === info.anioIncompleto));
+
+  // Compras de una marca en un año (<año>.json); null = sin compras en el período ("—").
+  function compras(periodo, clave, alCorte) {
+    const m = periodo && periodo.marcas.find(x => x.clave === clave);
+    const c = m && m.compras && (alCorte ? m.compras.alCorte : m.compras.anual);
+    return c && Math.abs(c.total) >= EPS ? c : null;
+  }
+
+  // Variación % de B respecto de A: solo si hubo compras en los dos años (A = 0 o sin compras → null).
+  const variacion = (a, b) => (a != null && b != null && a > EPS ? (b - a) / a : null);
+
+  // Una fila por marca (nunca una fila de total: las marcas están en monedas distintas).
+  function filas(marcas, perA, perB, alCorte) {
+    return marcas.map(m => {
+      const ca = compras(perA, m.clave, alCorte);
+      const cb = compras(perB, m.clave, alCorte);
+      const a = ca ? ca.total : null;
+      const b = cb ? cb.total : null;
+      return {
+        clave: m.clave, nombre: m.nombre, moneda: m.moneda, a, b,
+        dif: a == null && b == null ? null : (b || 0) - (a || 0),
+        pct: variacion(a, b),
+      };
+    });
+  }
+
+  // Orden por columna; los vacíos ("—") siempre al final.
+  function ordenar(fs, k, dir) {
+    return [...fs].sort((x, y) => {
+      const p = x[k], q = y[k];
+      if (typeof p === 'string' || typeof q === 'string') return dir * String(p || '').localeCompare(String(q || ''), 'es');
+      if (p == null && q == null) return x.nombre.localeCompare(y.nombre, 'es');
+      if (p == null) return 1;
+      if (q == null) return -1;
+      return dir * (p - q) || x.nombre.localeCompare(y.nombre, 'es');
+    });
+  }
+
+  // "Ene–07 dic" (hasta el día y mes del corte) o "Ene–Dic" (año completo).
+  function etiquetaPeriodo(corte, alCorte) {
+    if (!alCorte || !corte) return 'Ene–Dic';
+    return `Ene–${String(corte.getDate()).padStart(2, '0')} ${Util.MESES_CORTOS[corte.getMonth()].toLowerCase()}`;
+  }
+
+  // Meses para el gráfico mensual: con corte, los meses posteriores al mes de corte quedan vacíos (null).
+  function meses(c, alCorte, corte) {
+    return Array.from({ length: 12 }, (_, i) => {
+      if (alCorte && corte && i > corte.getMonth()) return null;
+      return c ? c.meses[i] : 0;
+    });
+  }
+
+  return { usaCorte, compras, variacion, filas, ordenar, etiquetaPeriodo, meses };
+})();
+
 
 /* ===================================================================== */
 /*  UI                                                                   */
@@ -148,6 +213,9 @@ const UI = (() => {
     modo: 'calendario', fiscal: null,                 // ficha: año calendario o fiscal (id "2025-2026")
     soloForecast: false, orden: { k: 'ytd', dir: -1 },
     soloDif: false, soloRevisar: false,
+    // Comparar años (Resumen): independiente del selector de año de la cabecera.
+    comp: { a: null, b: null, mismo: true, marcas: null /* Set de claves; null = todas */, ambos: false,
+      orden: { k: 'pct', dir: -1 }, detalle: null, filtroAbierto: false },
   };
   const periodos = {};        // archivo → datos del período ya descargados
   let turno = 0;              // evita pintar una vista vieja si se cambia de año mientras se descarga
@@ -311,6 +379,11 @@ const UI = (() => {
       estado.marca = modelo.marcas[0].clave;
       estado.anio = anioInicial();
       guardarAnio(estado.anio);
+      // Comparar años: por defecto, el año anterior (A) contra el año actual (B).
+      const disponibles = modelo.anios.map(a => a.anio);
+      estado.comp.b = disponibles.includes(modelo.anioDefecto) ? modelo.anioDefecto : disponibles[disponibles.length - 1];
+      estado.comp.a = Math.max(...disponibles.filter(a => a < estado.comp.b), -Infinity);
+      if (!Number.isFinite(estado.comp.a)) estado.comp.a = estado.comp.b;
       $('#carga').hidden = true;
       $('#app').hidden = false;
       $('#tabs').hidden = false;
@@ -579,7 +652,8 @@ const UI = (() => {
             </tbody>
           </table>
         </div>
-      </section>`;
+      </section>
+      <section class="panel comparar" id="comparar" aria-labelledby="comp-h"></section>`;
 
     $('#solo-fc').addEventListener('change', e => { estado.soloForecast = e.target.checked; renderResumen(); });
     $('#orden-sel').addEventListener('change', e => { estado.orden = { k: e.target.value, dir: estado.orden.dir }; renderResumen(); });
@@ -625,6 +699,237 @@ const UI = (() => {
         plugins: [pluginMeta, pluginEtiquetas],
       });
     }
+    renderComparar();
+  }
+
+  /* ---------- Resumen · Comparar años ---------- */
+  let compTurno = 0;
+  async function cargarArchivos(lista) {
+    const faltan = [...new Set(lista.filter(a => a && !periodos[a]))];
+    const datos = await Promise.all(faltan.map(a => Datos.cargarPeriodo(a)));
+    faltan.forEach((a, i) => { periodos[a] = datos[i]; });
+  }
+  const signo = v => (v > 0 ? '+' : v < 0 ? '−' : '');
+  const fmtDif = v => (v == null ? '—' : `${signo(v)}${nf.format(Math.abs(v))}`);
+  const fmtVar = v => (v == null || !Number.isFinite(v) ? '—' : `${signo(v)}${nf1.format(Math.abs(v) * 100)}%`);
+  const celdaMonto = v => (v == null ? '<span class="muted" data-tip="Sin compras en el período">—</span>' : fmt(v));
+  // La barra crece con la variación % y llega al tope en ±100% (más allá queda llena), para que una
+  // marca con +2.000% no deje al resto con barras vacías.
+  function tendencia(r) {
+    if (r.dif == null || Math.abs(r.dif) < 0.005) return '<span class="muted">—</span>';
+    const sube = r.dif > 0;
+    const ancho = r.pct == null ? 0 : Math.max(4, Math.min(1, Math.abs(r.pct)) * 100);
+    return `<span class="tend ${sube ? 'tend-sube' : 'tend-baja'}" role="img" aria-label="${sube ? 'Sube' : 'Baja'}${r.pct == null ? '' : ` ${fmtVar(r.pct)}`}">
+      <span class="tend-flecha" aria-hidden="true">${sube ? '▲' : '▼'}</span>${r.pct == null ? '' : `<span class="tend-barra"><span style="width:${ancho}%"></span></span>`}</span>`;
+  }
+
+  async function renderComparar() {
+    const host = $('#comparar');
+    if (!host) return;
+    const s = estado.comp;
+    const mio = ++compTurno;
+    const faltan = [archivoAnio(s.a), archivoAnio(s.b)].filter(a => a && !periodos[a]);
+    if (faltan.length) {
+      host.innerHTML = `<div class="panel-h"><h2 id="comp-h">Comparar años</h2></div><p class="estado-carga" role="status">Cargando ${esc([s.a, s.b].join(' y '))}…</p>`;
+      try {
+        await cargarArchivos(faltan);
+      } catch (err) {
+        console.error(err);
+        if (mio === compTurno && host.isConnected) host.innerHTML = `<div class="panel-h"><h2 id="comp-h">Comparar años</h2></div><p class="estado-carga error">${esc(err.message)}</p>`;
+        return;
+      }
+      if (mio !== compTurno || !host.isConnected) return;
+    }
+    pintarComparar(host);
+  }
+
+  function pintarComparar(host) {
+    ['compAnios', 'compMeses'].forEach(k => { if (charts[k]) { charts[k].destroy(); delete charts[k]; } });
+    const s = estado.comp;
+    const info = modelo.compras || {};
+    const alCorte = Comparar.usaCorte(info, s.a, s.b, s.mismo);
+    const periodoTxt = Comparar.etiquetaPeriodo(info.corte, alCorte);
+    const incompleto = [s.a, s.b].includes(info.anioIncompleto) ? info.anioIncompleto : null;
+    let fs = Comparar.filas(modelo.marcas, periodos[archivoAnio(s.a)], periodos[archivoAnio(s.b)], alCorte);
+    if (s.marcas) fs = fs.filter(r => s.marcas.has(r.clave));
+    if (s.ambos) fs = fs.filter(r => r.a != null && r.b != null);
+    fs = Comparar.ordenar(fs, s.orden.k, s.orden.dir);
+    const anios = [...modelo.anios].map(a => a.anio).reverse();
+    const selAnio = (id, val) => `<select id="${id}">${anios.map(a => `<option value="${a}" ${a === val ? 'selected' : ''}>${a}</option>`).join('')}</select>`;
+    const dd = info.corte ? `${info.corte.getDate()} de ${Util.MESES[info.corte.getMonth()]}` : '';
+    const notaPeriodo = alCorte
+      ? `Se comparan las compras del 1 de enero al ${esc(dd)} de cada año, porque ${esc(incompleto)} tiene datos hasta el ${esc(fmtFecha(info.corte))}.`
+      : incompleto
+        ? `<strong>${esc(incompleto)} está incompleto</strong> (datos hasta el ${esc(fmtFecha(info.corte))}): se compara contra el año completo ${esc(incompleto === s.a ? s.b : s.a)}.`
+        : 'Los dos años están completos: se comparan de enero a diciembre.';
+    const nSel = s.marcas ? s.marcas.size : modelo.marcas.length;
+    const cols = [
+      ['nombre', 'Marca', 'text'], ['moneda', 'Moneda', 'text'], ['a', `Compras ${s.a}`, 'num'], ['b', `Compras ${s.b}`, 'num'],
+      ['dif', `Diferencia (${s.b} − ${s.a})`, 'num'], ['pct', 'Variación %', 'num'],
+    ];
+    const { k, dir } = s.orden;
+    host.innerHTML = `
+      <div class="panel-h">
+        <h2 id="comp-h">Comparar años</h2>
+        <p class="nota">Compras (facturación) por marca, cada una en su moneda. No se suman montos entre marcas ni se incluye el backorder (el de años anteriores no es histórico).</p>
+      </div>
+      <div class="comp-controles">
+        <label class="campo campo-anio"><span>Año A</span>${selAnio('comp-a', s.a)}</label>
+        <label class="campo campo-anio"><span>Año B</span>${selAnio('comp-b', s.b)}</label>
+        <label class="interruptor"><input type="checkbox" role="switch" id="comp-mismo" ${s.mismo ? 'checked' : ''}><span class="interruptor-ui" aria-hidden="true"></span>Mismo período
+          <span class="periodo-tag" id="comp-periodo" data-tip="Período comparado en los dos años">${esc(periodoTxt)}</span></label>
+        <details class="filtro-marcas" id="comp-filtro" ${s.filtroAbierto ? 'open' : ''}>
+          <summary>Marcas: ${nSel === modelo.marcas.length ? 'todas' : `${nSel} de ${modelo.marcas.length}`}</summary>
+          <div class="filtro-pop">
+            <div class="filtro-acciones"><button type="button" class="link" data-filtro="todas">Todas</button><button type="button" class="link" data-filtro="ninguna">Ninguna</button></div>
+            ${modelo.marcas.map(m => `<label class="check"><input type="checkbox" data-marca-filtro="${esc(m.clave)}" ${!s.marcas || s.marcas.has(m.clave) ? 'checked' : ''}> ${esc(m.nombre)}</label>`).join('')}
+          </div>
+        </details>
+        <label class="check"><input type="checkbox" id="comp-ambos" ${s.ambos ? 'checked' : ''}> Solo marcas con movimiento en ambos años</label>
+      </div>
+      <p class="nota comp-nota" id="comp-nota">${notaPeriodo}</p>
+      <div class="tabla-wrap comp-wrap">
+        <table class="tabla tabla-comp" id="tabla-comp">
+          <thead><tr>${cols.map(([ck, cl, t]) => `<th scope="col" class="${t === 'num' ? 'n' : ''}${ck === 'nombre' ? ' col-fija' : ''}" aria-sort="${ck === k ? (dir > 0 ? 'ascending' : 'descending') : 'none'}"><button type="button" data-comp-orden="${ck}">${esc(cl)}${ck === k ? `<span aria-hidden="true">${dir > 0 ? ' ↑' : ' ↓'}</span>` : ''}</button></th>`).join('')}<th scope="col">Tendencia</th></tr></thead>
+          <tbody>${fs.map(r => `
+            <tr class="fila-click${r.clave === s.detalle ? ' fila-sel' : ''}" data-comp="${esc(r.clave)}" tabindex="0" aria-expanded="${r.clave === s.detalle}">
+              <th scope="row" class="col-fija">${esc(r.nombre)}</th>
+              <td>${esc(r.moneda)}</td>
+              <td class="n">${celdaMonto(r.a)}</td>
+              <td class="n">${celdaMonto(r.b)}</td>
+              <td class="n">${r.dif == null ? '<span class="muted">—</span>' : fmtDif(r.dif)}</td>
+              <td class="n">${r.pct == null ? `<span class="muted"${r.a == null || r.b == null ? ' data-tip="Sin compras en uno de los años: no se calcula la variación"' : ''}>—</span>` : fmtVar(r.pct)}</td>
+              <td>${tendencia(r)}</td>
+            </tr>`).join('') || `<tr><td colspan="7" class="vacio">No hay marcas que cumplan el filtro.</td></tr>`}
+          </tbody>
+        </table>
+      </div>
+      <p class="nota">Clic en una marca para ver su detalle. Variación % = (${esc(s.b)} − ${esc(s.a)}) / ${esc(s.a)}; "—" si la marca no tuvo compras en uno de los años. La barra de tendencia se llena con una variación de ±100% o más.</p>
+      <div id="comp-detalle"></div>`;
+
+    const rehacer = () => renderComparar();
+    $('#comp-a', host).addEventListener('change', e => { s.a = Number(e.target.value); rehacer(); });
+    $('#comp-b', host).addEventListener('change', e => { s.b = Number(e.target.value); rehacer(); });
+    $('#comp-mismo', host).addEventListener('change', e => { s.mismo = e.target.checked; rehacer(); });
+    $('#comp-ambos', host).addEventListener('change', e => { s.ambos = e.target.checked; rehacer(); });
+    $('#comp-filtro', host).addEventListener('toggle', e => { s.filtroAbierto = e.target.open; });
+    $$('[data-filtro]', host).forEach(b => b.addEventListener('click', () => {
+      s.marcas = b.dataset.filtro === 'todas' ? null : new Set();
+      rehacer();
+    }));
+    $$('[data-marca-filtro]', host).forEach(cb => cb.addEventListener('change', () => {
+      const sel = new Set($$('[data-marca-filtro]', host).filter(x => x.checked).map(x => x.dataset.marcaFiltro));
+      s.marcas = sel.size === modelo.marcas.length ? null : sel;
+      rehacer();
+    }));
+    $$('[data-comp-orden]', host).forEach(b => b.addEventListener('click', () => {
+      const ck = b.dataset.compOrden;
+      s.orden = { k: ck, dir: s.orden.k === ck ? -s.orden.dir : (ck === 'nombre' || ck === 'moneda' ? 1 : -1) };
+      rehacer();
+    }));
+    $$('[data-comp]', host).forEach(tr => {
+      const abrir = () => {
+        s.detalle = s.detalle === tr.dataset.comp ? null : tr.dataset.comp;
+        renderComparar().then(() => { const d = $('#comp-detalle'); if (s.detalle && d) d.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); });
+      };
+      tr.addEventListener('click', abrir);
+      tr.addEventListener('keydown', e => { if (e.key === 'Enter') abrir(); });
+    });
+    if (s.detalle) detalleComparar($('#comp-detalle', host), alCorte, periodoTxt);
+  }
+
+  // Detalle de una marca: compras por año (todos los años) y por mes (A vs B), y desglose por categoría.
+  async function detalleComparar(cont, alCorte, periodoTxt) {
+    const s = estado.comp;
+    const m = modelo.marcas.find(x => x.clave === s.detalle);
+    if (!m || !cont) return;
+    const mio = compTurno;
+    const todos = modelo.anios.map(a => a.anio);
+    const faltan = todos.map(archivoAnio).filter(a => a && !periodos[a]);
+    const cab = `<div class="comp-detalle-h"><div><h3>${esc(m.nombre)} <span class="moneda-chip">${esc(m.moneda)}</span></h3>
+        <p class="nota">Compras ${esc(periodoTxt)} en ${esc(m.moneda)}.</p></div>
+        <button type="button" class="btn-sec btn-mini" id="comp-cerrar">Cerrar</button></div>`;
+    if (faltan.length) {
+      cont.innerHTML = `${cab}<p class="estado-carga" role="status">Cargando años…</p>`;
+      try { await cargarArchivos(faltan); } catch (err) {
+        console.error(err);
+        if (mio === compTurno && cont.isConnected) cont.innerHTML = `${cab}<p class="estado-carga error">${esc(err.message)}</p>`;
+        return;
+      }
+      if (mio !== compTurno || !cont.isConnected) return;
+    }
+    const info = modelo.compras || {};
+    const c = anio => Comparar.compras(periodos[archivoAnio(anio)], m.clave, alCorte);
+    const porAnio = todos.map(a => { const x = c(a); return x ? x.total : null; });
+    const cA = c(s.a), cB = c(s.b);
+    const mesesA = Comparar.meses(cA, alCorte, info.corte);
+    const mesesB = Comparar.meses(cB, alCorte, info.corte);
+    const conCat = (info.aniosConCategorias || []).includes(s.a) && (info.aniosConCategorias || []).includes(s.b);
+    const cats = [...modelo.categorias, modelo.sinCategoria];
+    const catA = k => (cA ? cA.cat[k] : 0), catB = k => (cB ? cB.cat[k] : 0);
+    const filaCat = (nombre, a, b, clase = '') => `<tr class="${clase}"><th scope="row" class="col-fija">${esc(nombre)}</th><td class="n">${fmt(a)}</td><td class="n">${fmt(b)}</td><td class="n">${fmtDif(b - a)}</td><td class="n">${fmtVar(Comparar.variacion(a || null, b || null))}</td></tr>`;
+    const desglose = conCat
+      ? `<div class="tabla-wrap comp-wrap"><table class="tabla tabla-comp tabla-comp-cat">
+          <thead><tr><th scope="col" class="col-fija">Categoría</th><th scope="col" class="n">${esc(s.a)}</th><th scope="col" class="n">${esc(s.b)}</th><th scope="col" class="n">Diferencia</th><th scope="col" class="n">Variación %</th></tr></thead>
+          <tbody>${cats.map(k => filaCat(k, catA(k), catB(k), k === modelo.sinCategoria ? 'sin-cat' : '')).join('')}
+            ${filaCat(`Total ${m.nombre}`, cA ? cA.total : 0, cB ? cB.total : 0, 'fila-total-marca')}</tbody>
+        </table></div>`
+      : `<p class="nota">El desglose por categoría se muestra cuando los dos años tienen sus categorías completas (hoy: ${esc((info.aniosConCategorias || []).join(' y ') || '—')}).</p>`;
+    cont.innerHTML = `${cab}
+      <div class="comp-graficos">
+        <div><h4>Compras por año · ${esc(periodoTxt)}</h4>
+          <div class="leyenda-html"><span><i class="sw sw-a"></i>Año A (${esc(s.a)})</span><span><i class="sw sw-b"></i>Año B (${esc(s.b)})</span><span><i class="sw sw-otro"></i>Otros años</span></div>
+          <div class="chart-box" style="height:240px"><canvas id="ch-comp-anios" aria-label="Compras de ${esc(m.nombre)} por año"></canvas></div></div>
+        <div><h4>Compras por mes · ${esc(s.a)} vs ${esc(s.b)}</h4>
+          <div class="chart-box" style="height:262px"><canvas id="ch-comp-meses" aria-label="Compras de ${esc(m.nombre)} por mes, ${esc(s.a)} y ${esc(s.b)}"></canvas></div></div>
+      </div>
+      <details class="tabla-acc"><summary>Ver datos de los gráficos en tabla</summary>
+        <div class="tabla-wrap comp-wrap"><table class="tabla tabla-comp">
+          <thead><tr><th scope="col" class="col-fija">Año</th><th scope="col" class="n">Compras ${esc(periodoTxt)}</th></tr></thead>
+          <tbody>${todos.map((a, i) => `<tr><th scope="row" class="col-fija">${a}</th><td class="n">${celdaMonto(porAnio[i])}</td></tr>`).join('')}</tbody>
+        </table></div>
+        <div class="tabla-wrap comp-wrap"><table class="tabla tabla-comp">
+          <thead><tr><th scope="col" class="col-fija">Mes</th><th scope="col" class="n">${esc(s.a)}</th><th scope="col" class="n">${esc(s.b)}</th><th scope="col" class="n">Diferencia</th></tr></thead>
+          <tbody>${Util.MESES_CORTOS.map((mm, i) => `<tr><th scope="row" class="col-fija">${mm}</th><td class="n">${fmt(mesesA[i])}</td><td class="n">${fmt(mesesB[i])}</td><td class="n">${mesesA[i] == null ? '—' : fmtDif(mesesB[i] - mesesA[i])}</td></tr>`).join('')}</tbody>
+        </table></div>
+      </details>
+      <h4>Desglose por categoría</h4>
+      ${desglose}`;
+    $('#comp-cerrar', cont).addEventListener('click', () => { s.detalle = null; renderComparar(); });
+
+    if (sinChart()) return;
+    const colA = css('--cmp-a'), colB = css('--s1'), colOtro = css('--ref');
+    const tick = v => nfCompacto.format(v);
+    charts.compAnios = new Chart($('#ch-comp-anios', cont), {
+      type: 'bar',
+      data: { labels: todos.map(String), datasets: [{ label: `Compras ${periodoTxt}`, data: porAnio,
+        backgroundColor: todos.map(a => (a === s.a ? colA : a === s.b ? colB : colOtro)), borderRadius: 4, maxBarThickness: 56 }] },
+      options: {
+        responsive: true, maintainAspectRatio: false, layout: { padding: { top: 18 } },
+        scales: { y: { beginAtZero: true, grid: { color: css('--grid') }, ticks: { callback: tick } }, x: { grid: { display: false } } },
+        plugins: {
+          legend: { display: false },
+          tooltip: { callbacks: { label: x => `${fmt(x.parsed.y)} ${m.moneda}` } },
+          etiquetas: { color: css('--ink-2'), fmt: v => tick(v) },
+        },
+      },
+      plugins: [pluginEtiquetas],
+    });
+    charts.compMeses = new Chart($('#ch-comp-meses', cont), {
+      type: 'bar',
+      data: { labels: Util.MESES_CORTOS, datasets: [
+        { label: String(s.a), data: mesesA, backgroundColor: colA, borderRadius: 4, maxBarThickness: 18, categoryPercentage: 0.8, barPercentage: 0.9 },
+        { label: String(s.b), data: mesesB, backgroundColor: colB, borderRadius: 4, maxBarThickness: 18, categoryPercentage: 0.8, barPercentage: 0.9 },
+      ] },
+      options: {
+        responsive: true, maintainAspectRatio: false, interaction: { mode: 'index', intersect: false },
+        scales: { y: { beginAtZero: true, grid: { color: css('--grid') }, ticks: { callback: tick } }, x: { grid: { display: false } } },
+        plugins: {
+          legend: { position: 'top', align: 'start', labels: { boxWidth: 12, boxHeight: 12, useBorderRadius: true, borderRadius: 3 } },
+          tooltip: { callbacks: { label: x => `${x.dataset.label}: ${x.parsed.y == null ? '—' : `${fmt(x.parsed.y)} ${m.moneda}`}` } },
+        },
+      },
+    });
   }
 
   /* ---------- Vista Ficha ---------- */
@@ -1290,3 +1595,6 @@ if (typeof document !== 'undefined') {
   });
 }
 
+
+/* Node (tests): expone la lógica pura sin tocar el DOM. En el navegador no hace nada. */
+if (typeof module !== 'undefined' && module.exports) module.exports = { Util, Comparar };

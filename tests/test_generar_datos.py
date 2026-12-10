@@ -289,6 +289,129 @@ def test_suma_de_anios_igual_total_base_por_marca(datos):
     assert all(c["ok"] for c in datos["index"]["cuadre"]) and len(datos["index"]["cuadre"]) == 12
 
 
+# ── Comparar años (Resumen): compras por marca ──
+
+def _facturas_excel(ruta):
+    """(marca, fecha, total) de cada factura, leído directo del cache del Excel (independiente del recálculo)."""
+    ws = openpyxl.load_workbook(ruta, data_only=True, read_only=True)[gd.HOJA_FACTURACION]
+    filas = ws.iter_rows(values_only=True)
+    enc = [gd.txt(h) for h in next(filas)]
+    im, ifec, it = enc.index("Proveedor"), enc.index("Fecha de contabilización"), enc.index("Total moneda marca")
+    return [(gd.clave(f[im]), f[ifec], f[it]) for f in filas
+            if isinstance(f[it], (int, float)) and isinstance(f[ifec], (datetime, date))]
+
+
+def _compras_excel(datos, hasta_corte):
+    corte = datetime.strptime(datos["index"]["meta"]["compras"]["corte"], "%Y-%m-%d")
+    tot = defaultdict(float)
+    for mc, fecha, total in _facturas_excel(_excel_referencia()):
+        if not hasta_corte or (fecha.month, fecha.day) <= (corte.month, corte.day):
+            tot[(mc, fecha.year)] += total
+    return tot
+
+
+def _compras_json(datos, clave_compras):
+    return {(m["clave"], a["anio"]): m["compras"][clave_compras]["total"]
+            for a in datos["index"]["anios"] for m in datos["archivos"][a["archivo"]]["marcas"]}
+
+
+def test_comparar_mismo_periodo_igual_facturas_hasta_el_dia_y_mes_del_corte(datos):
+    meta = datos["index"]["meta"]["compras"]
+    assert meta["corte"] == datos["index"]["meta"]["fact"]["corte"] == "2026-12-07"
+    assert meta["anioIncompleto"] == 2026
+    esperado, json_ = _compras_excel(datos, hasta_corte=True), _compras_json(datos, "alCorte")
+    claves_marca = {m["clave"] for m in datos["index"]["marcas"]}
+    for (mc, anio), total in esperado.items():
+        if mc in claves_marca:                                  # solo marcas con hoja (las del panel)
+            assert json_.get((mc, anio), 0.0) == pytest.approx(total, abs=0.01), (mc, anio)
+    for k, v in json_.items():
+        assert v == pytest.approx(esperado.get(k, 0.0), abs=0.01), k
+    # Referencias: Ene–07 dic de cada año
+    assert json_[("steelco", 2025)] == pytest.approx(845143) and json_[("steelco", 2026)] == pytest.approx(1700699)
+    assert json_[("pentax", 2024)] == pytest.approx(939168)
+
+
+def test_comparar_anio_completo_igual_total_anual(datos):
+    esperado, json_ = _compras_excel(datos, hasta_corte=False), _compras_json(datos, "anual")
+    for k, v in json_.items():
+        assert v == pytest.approx(esperado.get(k, 0.0), abs=0.01), k
+    for a in datos["index"]["anios"]:
+        for m in datos["archivos"][a["archivo"]]["marcas"]:
+            c = m["compras"]
+            assert c["anual"]["total"] == pytest.approx(m["bloque"]["calc"]["total"]["fact"], abs=0.01)
+            assert sum(c["anual"]["meses"]) == pytest.approx(c["anual"]["total"], abs=0.01)
+            assert sum(c["anual"]["cat"].values()) == pytest.approx(c["anual"]["total"], abs=0.01)
+            assert sum(c["alCorte"]["cat"].values()) == pytest.approx(c["alCorte"]["total"], abs=0.01)
+    assert json_[("pentax", 2024)] == pytest.approx(1546502)        # = facturación 2024 del panel
+    assert datos["index"]["meta"]["compras"]["aniosConCategorias"] == [2025, 2026]
+
+
+def test_comparar_logica_del_panel(datos, tmp_path):
+    """Corre la lógica pura de docs/app.js (objeto Comparar) con Node sobre los JSON reales."""
+    import shutil
+    import subprocess
+    if not shutil.which("node"):
+        pytest.skip("Node no está instalado: no se puede probar la lógica JS del panel.")
+    for nombre, contenido in {**datos["archivos"], "index.json": datos["index"]}.items():
+        (tmp_path / nombre).write_text(json.dumps(contenido, ensure_ascii=False), encoding="utf-8")
+    script = tmp_path / "prueba.js"
+    script.write_text(r"""
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const { Comparar } = require(process.argv[2]);
+const dir = process.argv[3];
+const leer = f => JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+const idx = leer('index.json');
+const per = Object.fromEntries(idx.anios.map(a => [a.anio, leer(a.archivo)]));
+const info = { anioIncompleto: idx.meta.compras.anioIncompleto };
+const total = (anio, clave, k) => { const m = per[anio].marcas.find(x => x.clave === clave); return m ? m.compras[k].total : 0; };
+
+// "Mismo período": solo si uno de los años está incompleto (2026)
+assert.strictEqual(Comparar.usaCorte(info, 2025, 2026, true), true);
+assert.strictEqual(Comparar.usaCorte(info, 2023, 2024, true), false);
+assert.strictEqual(Comparar.usaCorte(info, 2025, 2026, false), false);
+
+// Variación %: no se calcula si A es 0 o si falta un año
+assert.strictEqual(Comparar.variacion(0, 100), null);
+assert.strictEqual(Comparar.variacion(null, 100), null);
+assert.strictEqual(Comparar.variacion(100, null), null);
+assert.strictEqual(Comparar.variacion(100, 150), 0.5);
+const falso = (clave, t) => ({ marcas: [{ clave, compras: { anual: { total: t, meses: [], cat: {} }, alCorte: { total: t, meses: [], cat: {} } } }] });
+const [r0] = Comparar.filas([{ clave: 'x', nombre: 'X', moneda: 'EUR' }], falso('x', 0), falso('x', 500), false);
+assert.strictEqual(r0.a, null); assert.strictEqual(r0.pct, null); assert.strictEqual(r0.dif, 500);
+
+for (const [a, b, mismo] of [[2025, 2026, true], [2025, 2026, false], [2023, 2024, true]]) {
+  const alCorte = Comparar.usaCorte(info, a, b, mismo);
+  const k = alCorte ? 'alCorte' : 'anual';
+  const filas = Comparar.filas(idx.marcas, per[a], per[b], alCorte);
+  // Una fila por marca y ninguna fila de total entre marcas
+  assert.strictEqual(filas.length, idx.marcas.length);
+  assert.deepStrictEqual(filas.map(r => r.clave).sort(), idx.marcas.map(m => m.clave).sort());
+  assert.ok(filas.every(r => !/total/i.test(r.nombre) && idx.marcas.some(m => m.clave === r.clave && m.nombre === r.nombre)));
+  for (const r of filas) {
+    const ta = total(a, r.clave, k), tb = total(b, r.clave, k);
+    assert.strictEqual(r.a, ta ? ta : null, `${r.nombre} ${a}`);
+    assert.strictEqual(r.b, tb ? tb : null, `${r.nombre} ${b}`);
+    if (!ta || !tb) assert.strictEqual(r.pct, null, `${r.nombre}: sin variación si falta un año`);
+    else assert.ok(Math.abs(r.pct - (tb - ta) / ta) < 1e-12);
+  }
+}
+// Steelco Ene–07 dic: 845.143 (2025) → 1.700.699 (2026)
+const st = Comparar.filas(idx.marcas, per[2025], per[2026], true).find(r => r.clave === 'steelco');
+assert.ok(Math.abs(st.a - 845143) < 0.01 && Math.abs(st.b - 1700699) < 0.01);
+// Orden por variación %: vacíos al final
+const ord = Comparar.ordenar(Comparar.filas(idx.marcas, per[2023], per[2024], false), 'pct', -1);
+const vacios = ord.findIndex(r => r.pct == null);
+assert.ok(vacios === -1 || ord.slice(vacios).every(r => r.pct == null));
+assert.strictEqual(Comparar.etiquetaPeriodo(new Date(2026, 11, 7), true), 'Ene–07 dic');
+assert.strictEqual(Comparar.etiquetaPeriodo(new Date(2026, 11, 7), false), 'Ene–Dic');
+console.log('ok');
+""", encoding="utf-8")
+    r = subprocess.run(["node", str(script), str(RAIZ / "docs" / "app.js"), str(tmp_path)], capture_output=True, text=True, encoding="utf-8")
+    assert r.returncode == 0 and r.stdout.strip() == "ok", r.stderr or r.stdout
+
+
 def test_anio_sin_forecast_muestra_guion(datos):
     # 2023 y 2024: sin hoja → sin forecast; cumplimiento "—" (None), nunca 0 %
     for archivo in ("2023.json", "2024.json"):
