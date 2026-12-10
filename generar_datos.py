@@ -2,8 +2,8 @@
 generar_datos.py
 ================
 Precalcula el cumplimiento de proveedores a partir del Excel consolidado y lo
-guarda en docs/datos_cumplimiento.json, que consume el panel estático
-(HTML/JS puro en GitHub Pages, sin Python en vivo).
+guarda en docs/datos/ (index.json + un JSON por año calendario y por año fiscal),
+que consume el panel estático (HTML/JS puro en GitHub Pages, sin Python en vivo).
 
 USO (cada vez que se actualiza el Excel):
 
@@ -19,7 +19,10 @@ Pasos:
      desde los datos crudos (marca, año, mes, categoría, moneda marca, TC y total)
      y lo compara contra el valor cacheado de cada columna con fórmula.
   2. Valida categorías, monedas y tipos de cambio de las marcas con hoja visible.
-  3. Calcula el cumplimiento y lo concilia contra las hojas de marca visibles.
+  3. Agrupa las hojas de marca por marca (A1) y año (fila 1), calcula el cumplimiento
+     de cada año de la base y lo concilia celda a celda donde existe la hoja; los
+     demás años quedan "calculados por la app". Control de cuadre: suma de los años
+     = total de la base por marca.
   4. Compara contra la versión anterior y escribe reportes/cambios_<ant>_a_<act>.md.
 
 Si algo no cuadra, termina con error y NO escribe el JSON.
@@ -44,6 +47,13 @@ from openpyxl.utils.datetime import from_excel
 # CONFIGURACIÓN
 # ──────────────────────────────────────────────────────────────────────
 
+# Años (calendario) cuyo forecast cargado en el Excel aún NO es el definitivo.
+# El panel muestra "Forecast pendiente" y "—" en el cumplimiento de esos años;
+# la conciliación celda a celda de sus hojas se hace igual (incluido el forecast),
+# pero el JSON no publica ese forecast ni su cumplimiento.
+# Cuando se cargue el forecast real de un año, basta con sacarlo de aquí.
+FORECAST_PENDIENTE = {2025}
+
 # False → el JSON no incluye las tablas de BO abiertas ni de facturas
 # (ni OC, ni productos, ni precios): solo agregados. El panel oculta esas tablas.
 INCLUIR_DETALLE = True
@@ -51,8 +61,16 @@ INCLUIR_DETALLE = True
 CARPETA_EXCEL = Path("data/raw")
 NOMBRE_CARPETA_ANTERIORES = "old"           # data/raw/old/ (sin distinguir mayúsculas)
 CARPETA_REPORTES = Path("reportes")
-SALIDA_JSON = Path("docs/datos_cumplimiento.json")
+CARPETA_DATOS = Path("docs/datos")          # index.json + <año>.json + fiscal_<año>-<año>.json
 PATRON_ARCHIVO = re.compile(r"^(\d{8}).*\.xlsx$")
+
+# Textos del panel por año
+AVISO_BO_ANIO_ANTERIOR = "El backorder corresponde a OC de este año que siguen pendientes hoy, no al BO que existía en ese momento."
+AVISO_BO_FISCAL_ANTERIOR = "El backorder corresponde a OC de este año fiscal que siguen pendientes hoy, no al BO que existía en ese momento."
+ROTULO_APP = "Calculada por la app (sin hoja de referencia en el Excel)"
+
+# Validaciones de la exportación
+DIAS_BO_CORTADO = 30            # aviso si la fecha máxima del BO es > 30 días anterior a la de facturación
 
 # Nombres EXACTOS (sin trim). Ojo: existe una hoja oculta "BBDD Facturacion "
 # (con espacio final), base antigua de 2025, que NO debe leerse nunca.
@@ -506,6 +524,7 @@ def normalizar(tabla: dict, tipo: str, p: dict, problemas: list) -> dict:
             "cat": categoria(calc["cat"]),
         }
         if tipo == "fact":
+            reg["nombre"] = txt(c["nombre"])
             reg["folio"] = txt(c["folio"])
             reg["comentarios"] = txt(c["comentarios"])
             reg["oc"] = txt(c["oc"])
@@ -599,15 +618,44 @@ def leer_bloque(ws, hoja: str, c0: int, tipo: str) -> dict:
                 fc_derivado[i] = True
 
     ok = not errores
+    titulo = _titulo_bloque(tipo, meses) if ok else ("Año calendario" if tipo == "calendario" else "Año fiscal USA")
+    b = {"tipo": tipo, "hoja": hoja, "c0": c0, "titulo": titulo, "meses": meses, "errores": errores,
+         "fc_mes": fc_mes, "fc_mes_celda": fc_mes_celda, "fc_trim": fc_trim, "fc_total": fc_total,
+         "fc_derivado": fc_derivado, "ws": ws, "origen": "excel"}
+    b["id"] = id_bloque(b) if ok else None
+    return b
+
+
+def _titulo_bloque(tipo: str, meses: list[dict]) -> str:
     ini, fin = meses[0], meses[11]
     if tipo == "calendario":
-        titulo = f"Año calendario {ini['anio']}" if ok else "Año calendario"
-    else:
-        titulo = (f"Año fiscal USA ({mes_corto(ini['anio'], ini['mes'])} – {mes_corto(fin['anio'], fin['mes'])})"
-                  if ok else "Año fiscal USA")
-    return {"tipo": tipo, "hoja": hoja, "c0": c0, "titulo": titulo, "meses": meses, "errores": errores,
-            "fc_mes": fc_mes, "fc_mes_celda": fc_mes_celda, "fc_trim": fc_trim, "fc_total": fc_total,
-            "fc_derivado": fc_derivado, "ws": ws}
+        return f"Año calendario {ini['anio']}"
+    return f"Año fiscal USA ({mes_corto(ini['anio'], ini['mes'])} – {mes_corto(fin['anio'], fin['mes'])})"
+
+
+def id_bloque(b: dict) -> str:
+    """cal-2026 (año calendario) · fis-2025-2026 (año fiscal que empieza en 2025)."""
+    ini, fin = b["meses"][0], b["meses"][11]
+    return f'cal-{ini["anio"]}' if b["tipo"] == "calendario" else f'fis-{ini["anio"]}-{fin["anio"]}'
+
+
+def bloque_app(tipo: str, anio_ini: int, mes_ini: int) -> dict:
+    """Período sin hoja de referencia en el Excel: 12 meses desde (anio_ini, mes_ini), sin forecast.
+    Se calcula con la misma lógica, pero no hay celdas contra las que conciliar."""
+    meses, a, m = [], anio_ini, mes_ini
+    for _ in range(12):
+        meses.append({"col": None, "mes": m, "anio": a})
+        a, m = (a + 1, 0) if m == 11 else (a, m + 1)
+    b = {"tipo": tipo, "hoja": None, "c0": 0, "titulo": _titulo_bloque(tipo, meses), "meses": meses, "errores": [],
+         "fc_mes": [None] * 12, "fc_mes_celda": [None] * 12, "fc_trim": [None] * 4, "fc_total": None,
+         "fc_derivado": [False] * 12, "ws": None, "origen": "app"}
+    b["id"] = id_bloque(b)
+    return b
+
+
+def _celdas_bloque(b: dict) -> list:
+    """Valores cacheados de las filas 1–23 y columnas Item…S del bloque (para detectar copias)."""
+    return [[valor(b["ws"], f, b["c0"] + off) for off in range(COL_PARTICIPACION + 1)] for f in range(1, 24)]
 
 
 def calcular_bloque(b: dict, marca_clave: str, idx_f: dict, idx_b: dict, corte_idx: int) -> dict:
@@ -684,7 +732,7 @@ def conciliar_bloque(b: dict, calc: dict) -> list[dict]:
         dif = None if ex_v is None else ap_v - ex_v
         tol = TOLERANCIA_PCT if tipo == "pct" else TOLERANCIA_MONTO
         ok = dif is not None and abs(dif) <= tol + 1e-9
-        items.append({"concepto": concepto, "celda": f"{ref_hoja(hoja)}!{dir_celda(fila, c0 + off)}",
+        items.append({"concepto": concepto, "fila": fila, "celda": f"{ref_hoja(hoja)}!{dir_celda(fila, c0 + off)}",
                       "excel": None if (ex is None or no_num) else ex, "excelVacia": ex is None,
                       "excelNoNumerico": no_num, "app": app, "dif": dif, "ok": ok, "tipo": tipo, "nota": nota})
 
@@ -766,7 +814,7 @@ def vista_excel(b: dict, calc: dict) -> tuple[dict, list[str]]:
         suma = [0.0] * len(cols)
         suma_pct = 0.0
         for cat, nfila in zip(CATEGORIAS, filas_cat):
-            etiqueta_hoja = clave(valor(b["ws"], nfila, b["c0"]))
+            etiqueta_hoja = clave(valor(b["ws"], nfila, b["c0"])) if b["ws"] is not None else cat.lower()
             if etiqueta_hoja != cat.lower():
                 errores.append(f'{b["hoja"]}!{dir_celda(nfila, b["c0"])}: se esperaba "{cat.upper()}" y dice "{etiqueta_hoja}".')
             vals = _expandir([m[clave_cat][cat] for m in meses], cols)
@@ -774,7 +822,7 @@ def vista_excel(b: dict, calc: dict) -> tuple[dict, list[str]]:
             fila(f"{seccion}_{cat.lower()}", cat, seccion, nfila, "monto", vals, pct=pct)
             suma = [a + v for a, v in zip(suma, vals)]
             suma_pct += pct
-        if clave(valor(b["ws"], fila_total, b["c0"])) != "total":
+        if b["ws"] is not None and clave(valor(b["ws"], fila_total, b["c0"])) != "total":
             errores.append(f'{b["hoja"]}!{dir_celda(fila_total, b["c0"])}: se esperaba "Total".')
         fila(f"{seccion}_total", "Total", seccion, fila_total, "monto", suma, pct=suma_pct)
 
@@ -849,20 +897,40 @@ def _desc_reg(r) -> str:
             f'{fmt_monto(r["monto_orig"])} {r["moneda_orig"] or "(sin moneda)"} → {fmt_monto(r["total"])} {r["moneda_marca"]}')
 
 
-def validar_marcas(marcas: list[dict], registros: list[dict], params: dict, problemas: list, permitir_sin_categoria: bool):
+def _grupo_sin_categoria(r) -> str:
+    """Motivo por el que un documento quedó en "Sin categoría"."""
+    k = clave(r["cat_raw"])
+    if k == "error":
+        return "folio no está en el Diccionario" if r["tipo"] == "fact" else "producto no está en el Diccionario"
+    if k in ("", "0"):
+        return "categoría vacía en el Diccionario"
+    return "categoría no estándar"
+
+
+def validar_marcas(marcas: list[dict], registros: list[dict], params: dict, problemas: list, permitir_sin_categoria: bool,
+                   anio_corte: int | None = None):
+    """Categorías y monedas de las marcas con hoja visible.
+
+    Categorías: estricta (error) en el año de corte y en el año fiscal en curso, salvo documentos con monto 0 (aviso);
+    aviso en los años anteriores, separando "no está en el Diccionario", "categoría vacía" y "categoría no estándar".
+    Se revisa toda la facturación y el BO con cantidad pendiente."""
     por_marca: dict = {}
     for r in registros:
         por_marca.setdefault(r["marca_clave"], []).append(r)
 
-    sin_cat, monedas_mal = [], []
+    estricto_err, estricto_cero, anteriores = [], [], {}
+    monedas_mal, mezclas = [], []
     for m in marcas:
         regs = por_marca.get(m["clave"], [])
-        periodos = {(x["anio"], x["mes"]) for b in m["bloques"] for x in b["meses"]}
+        estrictos = m.get("mesesEstrictos") or set()
         for r in regs:
-            if r["cat"] != SIN_CATEGORIA:
+            if r["cat"] != SIN_CATEGORIA or (r["tipo"] == "bo" and r["cantidad"] <= 0):
                 continue
-            if (r["tipo"] == "fact" and (r["anio"], r["mes"]) in periodos) or (r["tipo"] == "bo" and r["cantidad"] > 0):
-                sin_cat.append(f'{_desc_reg(r)} · categoría "{r["cat_raw"] or "(vacía)"}"')
+            texto = f'{_desc_reg(r)} · categoría "{r["cat_raw"] or "(vacía)"}"'
+            if (r["anio"], r["mes"]) in estrictos:
+                (estricto_cero if r["total"] == 0 else estricto_err).append(texto)
+            else:
+                anteriores.setdefault((r["anio"], _grupo_sin_categoria(r)), []).append(texto)
         # Moneda de reporte: la de Parametros Moneda o, si la marca no está, la de la mayoría de sus documentos.
         en_param = m["clave"] in params["monedas"]
         if en_param:
@@ -873,6 +941,9 @@ def validar_marcas(marcas: list[dict], registros: list[dict], params: dict, prob
                 if r["moneda_marca"]:
                     cuenta[r["moneda_marca"]] = cuenta.get(r["moneda_marca"], 0) + 1
             reporte = max(cuenta, key=cuenta.get) if cuenta else ""
+            usadas = sorted({r["moneda_marca"] for r in regs if r["moneda_marca"] and (anio_corte is None or r["anio"] < anio_corte)})
+            if len(usadas) > 1:
+                mezclas.append(f'{m["nombre"]}: {", ".join(usadas)}')
         m["moneda_reporte"] = reporte
         for r in regs:
             if r["tc"] is None:
@@ -880,19 +951,105 @@ def validar_marcas(marcas: list[dict], registros: list[dict], params: dict, prob
             elif not en_param and r["moneda_marca"] and r["moneda_marca"] != reporte:
                 monedas_mal.append(f'{_desc_reg(r)} · {m["nombre"]} se reporta en {reporte} y no está en {HOJA_MONEDA}: '
                                    f'agrega la marca (A:B) y el par "{r["moneda_orig"]}>{reporte}" (D:E)')
-    if sin_cat:
+
+    fiscales = sorted({m["fiscalEnCurso"] for m in marcas if m.get("fiscalEnCurso")})
+    periodo = f"{anio_corte}" + (f" y {', '.join(fiscales).replace('Año fiscal USA', 'año fiscal en curso')}" if fiscales else "")
+    if estricto_err:
         problemas.append({"nivel": "aviso" if permitir_sin_categoria else "error", "bloqueante": not permitir_sin_categoria,
-                          "titulo": f"{len(sin_cat)} documentos de marcas visibles sin categoría estándar (facturación del período y BO con cantidad pendiente)"
+                          "titulo": f"{len(estricto_err)} documentos de {periodo} sin categoría estándar (marcas con hoja: facturación y BO con cantidad pendiente)"
                           + (" — se continúa por --permitir-sin-categoria" if permitir_sin_categoria else " — usa --permitir-sin-categoria para continuar"),
-                          "detalle": _lista(sin_cat, 40), "filas": sin_cat})
+                          "detalle": _lista(estricto_err, 40), "filas": estricto_err})
     else:
-        problemas.append({"nivel": "ok", "titulo": "Categorías: toda la facturación del período y el BO pendiente de las marcas visibles es Equipos, Repuestos, Accesorios o Consumibles"})
+        problemas.append({"nivel": "ok", "titulo": f"Categorías {periodo}: toda la facturación y el BO pendiente de las marcas con hoja es Equipos, Repuestos, Accesorios o Consumibles"
+                                                   + (f" (salvo {len(estricto_cero)} documentos con monto 0)" if estricto_cero else "")})
+    if estricto_cero:
+        problemas.append({"nivel": "aviso", "titulo": f"{len(estricto_cero)} documentos de {periodo} con monto 0 sin categoría estándar (no bloquea)",
+                          "detalle": _lista(estricto_cero, 40), "filas": estricto_cero})
+    for (anio, grupo), filas in sorted(anteriores.items()):
+        n_fact = sum(1 for x in filas if x.startswith(HOJA_FACTURACION))
+        n_bo = len(filas) - n_fact
+        cuenta = " y ".join(t for t in (f"{n_fact} facturas" if n_fact else "", f"{n_bo} líneas de BO pendiente" if n_bo else "") if t)
+        problemas.append({"nivel": "aviso", "titulo": f"Categorías {anio} (año anterior, no bloquea) · {grupo}: {cuenta} de marcas con hoja quedan en \"{SIN_CATEGORIA}\"",
+                          "detalle": _lista(filas, 40), "filas": filas, "anio": anio})
     if monedas_mal:
         problemas.append({"nivel": "error", "bloqueante": True,
                           "titulo": f"{len(monedas_mal)} documentos de marcas visibles fuera de la moneda de reporte y sin tipo de cambio",
                           "detalle": _lista(monedas_mal, 30), "filas": monedas_mal})
     else:
-        problemas.append({"nivel": "ok", "titulo": "Monedas: todos los documentos de las marcas visibles están en la moneda de reporte de su marca o tienen tipo de cambio"})
+        problemas.append({"nivel": "ok", "titulo": "Monedas: todos los documentos de las marcas visibles (todos los años) están en la moneda de reporte de su marca o tienen tipo de cambio"})
+    if mezclas:
+        problemas.append({"nivel": "aviso", "titulo": f"Marcas que no están en {HOJA_MONEDA} y mezclan monedas en años anteriores a {anio_corte}",
+                          "detalle": _lista(mezclas, 20)})
+    else:
+        problemas.append({"nivel": "ok", "titulo": f"Ninguna marca fuera de {HOJA_MONEDA} mezcla monedas en los años anteriores a {anio_corte}"})
+
+
+def validar_forecast_identico(marcas: list[dict], problemas: list) -> None:
+    """Aviso: el forecast (fila 6) de un período es idéntico celda por celda al de otro período de la misma marca."""
+    pares = []
+    for m in marcas:
+        con_fc = [b for b in m["bloques"] if b["ws"] is not None
+                  and any(v for v in b["fc_mes_celda"] + b["fc_trim"] + [b["fc_total"]])]
+        for i, x in enumerate(con_fc):
+            for y in con_fc[i + 1:]:
+                if (x["fc_mes_celda"], x["fc_trim"], x["fc_total"]) == (y["fc_mes_celda"], y["fc_trim"], y["fc_total"]):
+                    pares.append(f'{m["nombre"]}: {x["titulo"]} (hoja "{x["hoja"]}") = {y["titulo"]} (hoja "{y["hoja"]}") · total {fmt_monto(x["fc_total"])}')
+    if pares:
+        problemas.append({"nivel": "aviso", "titulo": f"Forecast idéntico celda por celda entre períodos distintos de la misma marca ({len(pares)} casos): revisa si es el forecast real",
+                          "detalle": _lista(pares, 20), "filas": pares})
+    else:
+        problemas.append({"nivel": "ok", "titulo": "Ningún forecast es idéntico al de otro período de la misma marca"})
+
+
+def validar_exportacion(registros_f: list[dict], registros_b: list[dict], marcas: list[dict], corte_f, corte_b, problemas: list) -> None:
+    """Avisos sobre la exportación de SAP: folios repetidos, BO pendiente sin Referencia y BO cortado."""
+    # Mismo folio y proveedor registrado más de una vez (hoy se suman todos los registros).
+    grupos: dict = {}
+    for r in registros_f:
+        if r["folio"]:
+            grupos.setdefault((clave(r.get("nombre", "")), clave(r["folio"])), []).append(r)
+    dups = [v for v in grupos.values() if len(v) > 1]
+    if dups:
+        lineas = [f'{v[0]["marca"] or "(sin marca)"} · folio {v[0]["folio"]} ({v[0].get("nombre", "")}): {len(v)} registros que hoy se suman — '
+                  + " | ".join(f'fila {r["fila"]} {r["fecha"]:%Y-%m-%d} {fmt_monto(r["monto_orig"])} {r["moneda_orig"]} "{r["comentarios"]}"' for r in v)
+                  for v in sorted(dups, key=lambda v: v[0]["fecha"])]
+        problemas.append({"nivel": "aviso", "titulo": f'{HOJA_FACTURACION}: {len(dups)} folios del mismo proveedor registrados más de una vez (se suman todos)',
+                          "detalle": _lista(lineas, 20), "filas": lineas})
+    else:
+        problemas.append({"nivel": "ok", "titulo": f"{HOJA_FACTURACION}: ningún folio del mismo proveedor está registrado más de una vez"})
+    # Línea de BO pendiente de una marca con hoja sin "Referencia" (OC).
+    claves = {m["clave"] for m in marcas}
+    sin_ref = [_desc_reg(r) for r in registros_b if r["marca_clave"] in claves and r["cantidad"] > 0 and not r["referencia"]]
+    if sin_ref:
+        problemas.append({"nivel": "aviso", "titulo": f'{HOJA_BO}: {len(sin_ref)} líneas de BO pendiente de marcas con hoja sin "Referencia"',
+                          "detalle": _lista(sin_ref, 20), "filas": sin_ref})
+    else:
+        problemas.append({"nivel": "ok", "titulo": f'{HOJA_BO}: todas las líneas de BO pendiente de las marcas con hoja tienen "Referencia"'})
+    # Exportación de BO cortada.
+    if corte_f and corte_b:
+        dias = (corte_f.date() - corte_b.date()).days
+        if dias > DIAS_BO_CORTADO:
+            problemas.append({"nivel": "aviso", "titulo": f'La fecha máxima de "{HOJA_BO}" ({corte_b:%Y-%m-%d}) es {dias} días anterior a la de "{HOJA_FACTURACION}" '
+                                                          f'({corte_f:%Y-%m-%d}): la exportación del BO puede estar cortada'})
+        else:
+            problemas.append({"nivel": "ok", "titulo": f'Fechas máximas: "{HOJA_BO}" {corte_b:%Y-%m-%d} · "{HOJA_FACTURACION}" {corte_f:%Y-%m-%d} '
+                                                       f'(el BO no termina más de {DIAS_BO_CORTADO} días antes que la facturación)'})
+
+
+def control_cuadre(marcas: list[dict]) -> list[dict]:
+    """Por marca: suma de los bloques de año calendario = total de la base (facturación y BO)."""
+    salida = []
+    for m in marcas:
+        cal = [b for b in m["bloques"] if b["tipo"] == "calendario"]
+        e = {"marca": m["nombre"], "clave": m["clave"], "moneda": m.get("moneda") or m.get("moneda_reporte") or "",
+             "anios": {str(b["meses"][0]["anio"]): {"fact": b["calc"]["total"]["fact"], "bo": b["calc"]["total"]["bo"], "origen": b["origen"]} for b in cal},
+             "baseFact": sum(r["total"] for r in m["registros"] if r["tipo"] == "fact"),
+             "baseBO": sum(r["total"] for r in m["registros"] if r["tipo"] == "bo")}
+        e["sumaFact"] = sum(x["fact"] for x in e["anios"].values())
+        e["sumaBO"] = sum(x["bo"] for x in e["anios"].values())
+        e["ok"] = abs(e["sumaFact"] - e["baseFact"]) <= TOLERANCIA_MONTO and abs(e["sumaBO"] - e["baseBO"]) <= TOLERANCIA_MONTO
+        salida.append(e)
+    return salida
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -935,58 +1092,133 @@ def calcular(ruta: Path | str, permitir_sin_categoria: bool = False) -> dict:
     corte = max(cortes) if cortes else None
     corte_idx = idx_mes(corte.year, corte.month - 1) if corte else 10 ** 9
 
-    ocultas, marcas = [], []
+    ocultas, hojas_marca = [], []
     todos = n_f["registros"] + n_b["registros"]
     for nombre in wb.sheetnames:
         ws = wb[nombre]
         if hoja_oculta(ws):
             ocultas.append(nombre)
             continue
-        if clave(valor(ws, 2, 0)) != "item" or clave(valor(ws, 6, 0)) != "forecast":
-            continue
+        if clave(valor(ws, 2, 0)) == "item" and clave(valor(ws, 6, 0)) == "forecast":
+            hojas_marca.append(nombre)
+    if not hojas_marca:
+        raise ErrorCarga('No se encontraron hojas de marca visibles (A2 = "Item" y A6 = "Forecast").')
+
+    # 1) Bloques de las hojas visibles, agrupados por marca (A1) y período (año de la fila 1).
+    grupos: dict = {}
+    for nombre in hojas_marca:
+        ws = wb[nombre]
         nombre_marca = txt(valor(ws, 1, 0))
         mc = clave(nombre_marca)
-        bloques = [leer_bloque(ws, nombre, 0, "calendario")]
+        g = grupos.setdefault(mc, {"nombre": nombre_marca, "clave": mc, "hojas": [], "bloques": {}, "fiscal_mes": None})
+        g["hojas"].append(nombre)
+        bls = [leer_bloque(ws, nombre, 0, "calendario")]
         for c in range(19, ws.max_column):
             if clave(valor(ws, 2, c)) == "item":
-                bloques.append(leer_bloque(ws, nombre, c, "fiscal"))
+                bls.append(leer_bloque(ws, nombre, c, "fiscal"))
                 break
-        for b in bloques:
+        for b in bls:
             if b["errores"]:
                 problemas.append({"nivel": "error", "bloqueante": True, "titulo": f'Hoja "{nombre}", bloque {b["tipo"]}: estructura inesperada', "detalle": " ".join(b["errores"])})
-                b["calc"], b["conc"], b["conversion"], b["vista"], b["celdas"] = None, [], [], None, []
                 continue
+            if b["tipo"] == "fiscal" and g["fiscal_mes"] is None:
+                g["fiscal_mes"] = b["meses"][0]["mes"]
+            previo = g["bloques"].get(b["id"])
+            if previo is None:
+                g["bloques"][b["id"]] = b
+            elif b["tipo"] == "fiscal" and _celdas_bloque(b) == _celdas_bloque(previo):
+                problemas.append({"nivel": "info", "titulo": f'Hoja "{nombre}": el bloque {b["titulo"]} es una copia idéntica (celda a celda) del de la hoja '
+                                                             f'"{previo["hoja"]}"; se concilia una sola vez, en "{previo["hoja"]}".'})
+            else:
+                problemas.append({"nivel": "error", "bloqueante": True,
+                                  "titulo": f'{nombre_marca}: dos hojas para el mismo período ({b["titulo"]}): "{previo["hoja"]}" y "{nombre}"',
+                                  "detalle": "Cada marca debe tener una sola hoja por año calendario y un solo bloque por año fiscal."})
+
+    # 2) Años de la base (más los de las hojas) y, por marca, un bloque por año: el de la hoja si existe,
+    #    o uno calculado por la app. Las marcas con bloque fiscal tienen además todos sus años fiscales.
+    primer = min((r["fecha"] for r in todos), default=None)
+    anios = sorted({r["anio"] for r in todos} | {b["meses"][0]["anio"] for g in grupos.values()
+                                                 for b in g["bloques"].values() if b["tipo"] == "calendario"})
+    anio_corte = corte.year if corte else (max(anios) if anios else None)
+    marcas = []
+    for mc, g in grupos.items():
+        regs = [r for r in todos if r["marca_clave"] == mc]
+        con_movimiento = {r["anio"] for r in regs if r["tipo"] == "fact" or r["cantidad"] > 0 or r["total"]}
+        bloques = []
+        for a in anios:
+            b = g["bloques"].get(f"cal-{a}")
+            if b is None and a in con_movimiento:
+                b = bloque_app("calendario", a, 0)
+            if b is not None:
+                bloques.append(b)
+        fiscal_en_curso = None
+        if g["fiscal_mes"] is not None:
+            fm = g["fiscal_mes"]
+            de_hoja = {b["meses"][0]["anio"]: b for b in g["bloques"].values() if b["tipo"] == "fiscal"}
+            fiscales = dict(de_hoja)
+            if primer is not None and corte is not None:
+                ini_base = idx_mes(primer.year, primer.month - 1)
+                a = primer.year - 1
+                while idx_mes(a, fm) <= corte_idx:            # años fiscales completos dentro de la base, hasta el en curso
+                    if a not in fiscales and idx_mes(a, fm) >= ini_base:
+                        fiscales[a] = bloque_app("fiscal", a, fm)
+                    a += 1
+                ini_fy = corte.year if corte.month - 1 >= fm else corte.year - 1
+                fiscal_en_curso = fiscales.get(ini_fy) or bloque_app("fiscal", ini_fy, fm)
+            bloques += [fiscales[a] for a in sorted(fiscales)]
+        for b in bloques:
+            b["forecastPendiente"] = b["tipo"] == "calendario" and b["meses"][0]["anio"] in FORECAST_PENDIENTE
             b["calc"] = calcular_bloque(b, mc, idx_f, idx_b, corte_idx)
-            b["conc"] = conciliar_bloque(b, b["calc"])
             b["conversion"] = resumen_conversion(b["calc"])
             b["vista"], errores_vista = vista_excel(b, b["calc"])
-            if errores_vista:
-                problemas.append({"nivel": "error", "bloqueante": True, "titulo": f'Hoja "{nombre}", bloque {b["tipo"]}: etiquetas de categoría inesperadas', "detalle": " ".join(errores_vista)})
-            b["celdas"] = conciliar_celdas(b, b["vista"])
-        regs = [r for r in todos if r["marca_clave"] == mc]
+            if b["ws"] is not None:
+                b["conc"] = conciliar_bloque(b, b["calc"])
+                if errores_vista:
+                    problemas.append({"nivel": "error", "bloqueante": True, "titulo": f'Hoja "{b["hoja"]}", bloque {b["tipo"]}: etiquetas de categoría inesperadas', "detalle": " ".join(errores_vista)})
+                b["celdas"] = conciliar_celdas(b, b["vista"])
+            else:
+                b["conc"], b["celdas"] = [], []
         convertidos = [r for r in regs if r["convertido"] and r["tc"] is not None]
         pares_conv = []
         for r in convertidos:
             par = {"orig": r["moneda_orig"], "dest": r["moneda_marca"], "tc": r["tc"]}
             if par not in pares_conv:
                 pares_conv.append(par)
-        marcas.append({"hoja": nombre, "nombre": nombre_marca, "clave": mc, "bloques": bloques,
-                       "tieneFiscal": len(bloques) > 1, "convierte": bool(convertidos),
-                       "paresConversion": pares_conv, "sinFilas": not regs, "registros": regs})
-    if not marcas:
-        raise ErrorCarga('No se encontraron hojas de marca visibles (A2 = "Item" y A6 = "Forecast").')
+        estrictos = {(anio_corte, x) for x in range(12)} if anio_corte else set()
+        if fiscal_en_curso is not None:
+            estrictos |= {(x["anio"], x["mes"]) for x in fiscal_en_curso["meses"]}
+        marcas.append({"hoja": g["hojas"][0], "hojas": g["hojas"], "nombre": g["nombre"], "clave": mc, "bloques": bloques,
+                       "tieneFiscal": g["fiscal_mes"] is not None, "convierte": bool(convertidos),
+                       "paresConversion": pares_conv, "sinFilas": not regs, "registros": regs,
+                       "mesesEstrictos": estrictos,
+                       "fiscalEnCurso": fiscal_en_curso["titulo"] if fiscal_en_curso else None})
 
-    validar_marcas(marcas, todos, params, problemas, permitir_sin_categoria)
+    validar_marcas(marcas, todos, params, problemas, permitir_sin_categoria, anio_corte)
     for m in marcas:
         m["moneda"] = m["moneda_reporte"] or "—"
         if m["sinFilas"]:
             problemas.append({"nivel": "info", "titulo": f'{m["nombre"]}: no tiene filas en ninguna BBDD'})
+    validar_forecast_identico(marcas, problemas)
+    validar_exportacion(n_f["registros"], n_b["registros"], marcas, n_f["corte"], n_b["corte"], problemas)
     if ocultas:
         problemas.append({"nivel": "info", "titulo": "Hojas ocultas ignoradas (no se leen): " + ", ".join(f'"{n}"' for n in ocultas)})
 
-    # Conciliación celda a celda: todas las celdas de la vista Excel (incluye las de b["conc"]).
-    items = [i for m in marcas for b in m["bloques"] for i in b["celdas"]]
-    fallas = [i for i in items if not i["ok"]] + [i for m in marcas for b in m["bloques"] for i in b["conc"] if not i["ok"]]
+    # 3) Control de cuadre: por marca, la suma de los años calendario = total de la base.
+    cuadre = control_cuadre(marcas)
+    malos = [c for c in cuadre if not c["ok"]]
+    if malos:
+        problemas.append({"nivel": "error", "bloqueante": True,
+                          "titulo": f"Control de cuadre: en {len(malos)} marcas la suma de los años no es igual al total de la base",
+                          "detalle": _lista([f'{c["marca"]}: facturación Σ años {fmt_monto(c["sumaFact"])} vs base {fmt_monto(c["baseFact"])} · '
+                                             f'BO Σ años {fmt_monto(c["sumaBO"])} vs base {fmt_monto(c["baseBO"])}' for c in malos], 20)})
+    else:
+        problemas.append({"nivel": "ok", "titulo": f"Control de cuadre: para las {len(cuadre)} marcas con hoja, la suma de los años "
+                                                   f"({anios[0]}–{anios[-1]}) es igual al total de la base, en facturación y en BO"})
+
+    # Conciliación celda a celda: todas las celdas de la vista Excel de los bloques con hoja (incluye las de b["conc"]).
+    con_hoja = [b for m in marcas for b in m["bloques"] if b["ws"] is not None]
+    items = [i for b in con_hoja for i in b["celdas"]]
+    fallas = [i for i in items if not i["ok"]] + [i for b in con_hoja for i in b["conc"] if not i["ok"]]
     if fallas:
         def _v(x, tipo):
             return "no numérica" if x is None else (fmt_cl(x * 100, 2) + "%" if tipo == "pct" else fmt_monto(x))
@@ -999,6 +1231,8 @@ def calcular(ruta: Path | str, permitir_sin_categoria: bool = False) -> dict:
         "comparaciones": len(items),
         "ok": sum(1 for i in items if i["ok"]),
         "diferencias": len(fallas),
+        "bloquesConHoja": len(con_hoja),
+        "bloquesApp": sum(1 for m in marcas for b in m["bloques"] if b["ws"] is None),
         "errores": sum(1 for p in problemas if p["nivel"] == "error"),
         "erroresBloqueantes": sum(1 for p in problemas if p.get("bloqueante")),
         "avisos": sum(1 for p in problemas if p["nivel"] == "aviso"),
@@ -1008,7 +1242,7 @@ def calcular(ruta: Path | str, permitir_sin_categoria: bool = False) -> dict:
         "t_f": t_f, "t_b": t_b, "corte_f": n_f["corte"], "corte_b": n_b["corte"], "corte": corte,
         "params": params, "registros_f": n_f["registros"], "registros_b": n_b["registros"],
         "idx_f": idx_f, "idx_b": idx_b, "marcas": marcas, "problemas": problemas, "ocultas": ocultas,
-        "resumen": resumen,
+        "resumen": resumen, "anios": anios, "anio_corte": anio_corte, "cuadre": cuadre,
     }
 
 
@@ -1119,11 +1353,11 @@ def comparar_versiones(ant: dict, act: dict) -> dict:
             fila["aviso"] = any(i.get("aviso") for i in fila["items"])
             filas.append(fila)
 
-        # Cumplimientos y forecast por bloque
+        # Cumplimientos y forecast por bloque (mismo período en ambas versiones; los años con forecast pendiente no se comparan)
         m_ant = marcas_ant.get(mc)
         for b in m["bloques"]:
-            b_ant = next((x for x in (m_ant["bloques"] if m_ant else []) if x["tipo"] == b["tipo"]), None)
-            if not b["calc"]:
+            b_ant = next((x for x in (m_ant["bloques"] if m_ant else []) if x.get("id") == b.get("id")), None)
+            if not b["calc"] or b.get("forecastPendiente") or (b_ant and b_ant.get("forecastPendiente")):
                 continue
             ca = b_ant["calc"] if b_ant else None
             for q in range(4):
@@ -1273,6 +1507,8 @@ def reporte_markdown(cmp: dict) -> str:
                          f'{fmt_monto(i["ant"])} | {fmt_monto(i["act"])} | {fmt_monto(i["dif"])} |')
             L.append("")
     L += ["## Cumplimientos que cambian", ""]
+    if FORECAST_PENDIENTE:
+        L += [f'Años con forecast pendiente ({", ".join(str(a) for a in sorted(FORECAST_PENDIENTE))}): no se comparan su forecast ni su cumplimiento.', ""]
     if cmp["cumplimientos"]:
         L += ["| Marca | Bloque | Período | Antes | Ahora |", "|---|---|---|---:|---:|"]
         for c in cmp["cumplimientos"]:
@@ -1334,35 +1570,77 @@ def _fila_detalle_bo(r):
             "total": r["total"], "convertido": r["convertido"]}
 
 
-def _serializar_marca(m: dict, incluir_detalle: bool) -> dict:
-    salida = {k: m[k] for k in ("hoja", "nombre", "clave", "moneda", "tieneFiscal", "convierte", "paresConversion", "sinFilas")}
-    salida["bloques"] = []
-    for b in m["bloques"]:
-        sb = {"tipo": b["tipo"], "titulo": b["titulo"], "c0": b["c0"], "errores": b["errores"],
-              "meses": [{"anio": x["anio"], "mes": x["mes"]} for x in b["meses"]],
-              "conc": b["conc"], "conversion": b["conversion"], "calc": None, "vista": b.get("vista"),
-              "celdas": {"n": len(b.get("celdas") or []), "ok": sum(1 for i in b.get("celdas") or [] if i["ok"]),
-                         "fallas": [i for i in b.get("celdas") or [] if not i["ok"]]}}
-        c = b["calc"]
-        if c:
-            sb["calc"] = {
-                "meses": [{k: v for k, v in x.items() if not k.startswith("_")} for x in c["meses"]],
-                **{k: c[k] for k in ("trims", "total", "ytd", "catF", "catB", "rawF", "rawB", "fcSumaMeses", "tieneForecast", "hayDerivado")},
-            }
-        salida["bloques"].append(sb)
+def _pares_bloque(c: dict) -> list[dict]:
+    pares = []
+    for r in c["filasF"] + [r for r in c["filasB"] if r["cantidad"] > 0 or r["total"]]:
+        if r["convertido"] and r["tc"] is not None:
+            par = {"orig": r["moneda_orig"], "dest": r["moneda_marca"], "tc": r["tc"]}
+            if par not in pares:
+                pares.append(par)
+    return pares
+
+
+def _ocultar_forecast_conc(items: list[dict]) -> list[dict]:
+    """Conciliación de un año con forecast pendiente: se informa si cuadra, sin publicar forecast ni cumplimiento."""
+    salida = []
+    for i in items:
+        i = dict(i)
+        if i.get("fila") in (FILA["forecast"], FILA["cumpl"]):
+            i.update({"excel": None, "app": None, "dif": None, "excelVacia": False, "oculto": True,
+                      "nota": "Forecast pendiente: la celda se concilia contra el Excel, pero su valor no se publica"})
+        salida.append(i)
+    return salida
+
+
+def _serializar_bloque(b: dict) -> dict:
+    """Bloque de un período para el JSON. Con forecast pendiente no se publica el forecast ni el cumplimiento."""
+    c = b["calc"]
+    pend = bool(b.get("forecastPendiente"))
+    calc = {"meses": [{k: v for k, v in x.items() if not k.startswith("_")} for x in c["meses"]],
+            **{k: json.loads(json.dumps(c[k])) for k in ("trims", "total", "ytd", "catF", "catB", "rawF", "rawB",
+                                                         "fcSumaMeses", "tieneForecast", "hayDerivado")}}
+    vista = json.loads(json.dumps(b["vista"]))
+    if pend:
+        for x in calc["meses"]:
+            x["fc"], x["fcDerivado"] = None, False
+        for t in calc["trims"]:
+            t["fc"], t["cumpl"] = None, None
+        calc["total"]["fc"] = calc["total"]["cumpl"] = None
+        calc["ytd"]["fc"] = calc["ytd"]["cumpl"] = None
+        calc["fcSumaMeses"], calc["tieneForecast"], calc["hayDerivado"] = None, False, False
+        for f in vista["filas"]:
+            if f["clave"] in ("forecast", "cumpl"):
+                f["valores"] = [None] * len(f["valores"])
+                if "celda" in f:
+                    f["celda"] = [None] * len(f["celda"])
+                    f["derivado"] = [False] * len(f["derivado"])
+    pares = _pares_bloque(c)
+    celdas = b.get("celdas") or []
+    return {"id": b["id"], "tipo": b["tipo"], "titulo": b["titulo"], "origen": b["origen"], "hoja": b["hoja"],
+            "rotulo": ROTULO_APP if b["ws"] is None else None, "c0": b["c0"], "forecastPendiente": pend,
+            "meses": [{"anio": x["anio"], "mes": x["mes"]} for x in b["meses"]],
+            "convierte": bool(pares), "paresConversion": pares, "conversion": b["conversion"],
+            "calc": calc, "vista": vista,
+            "celdas": {"n": len(celdas), "ok": sum(1 for i in celdas if i["ok"])} if b["ws"] is not None else None}
+
+
+def _marca_periodo(m: dict, b: dict, incluir_detalle: bool) -> dict:
+    salida = {"clave": m["clave"], "nombre": m["nombre"], "moneda": m["moneda"], "hojas": m["hojas"],
+              "tieneFiscal": m["tieneFiscal"], "bloque": _serializar_bloque(b)}
     if incluir_detalle:
-        periodos = {(x["anio"], x["mes"]) for b in m["bloques"] for x in b["meses"]}
-        salida["detalle"] = {
-            "facturas": [_fila_detalle_fact(r) for r in m["registros"] if r["tipo"] == "fact" and (r["anio"], r["mes"]) in periodos],
-            "bo": [_fila_detalle_bo(r) for r in m["registros"] if r["tipo"] == "bo" and r["cantidad"] > 0],
-        }
+        salida["detalle"] = {"facturas": [_fila_detalle_fact(r) for r in b["calc"]["filasF"]],
+                             "bo": [_fila_detalle_bo(r) for r in b["calc"]["filasB"] if r["cantidad"] > 0]}
     return salida
 
 
 def serializar(res: dict, incluir_detalle: bool = INCLUIR_DETALLE, cambios: dict | None = None, avisos_seleccion=None) -> dict:
+    """{"index": …, "archivos": {"2026.json": …, "fiscal_2025-2026.json": …}}.
+    Cada archivo de período contiene solo los meses (y el detalle) de ese período."""
     def fecha_txt(d):
         return d.strftime("%Y-%m-%d") if d else None
 
+    corte = res["corte"]
+    corte_idx = idx_mes(corte.year, corte.month - 1) if corte else 10 ** 9
     problemas = [{"nivel": "aviso", "titulo": a} for a in (avisos_seleccion or [])] + [
         {k: v for k, v in p.items() if k != "filas"} for p in res["problemas"]]
     if not incluir_detalle:
@@ -1370,7 +1648,53 @@ def serializar(res: dict, incluir_detalle: bool = INCLUIR_DETALLE, cambios: dict
         for p in problemas:
             if p.get("detalle") and p["nivel"] in ("aviso", "error") and "fila" in p["detalle"]:
                 p["detalle"] = "(detalle omitido: INCLUIR_DETALLE = False; ver la salida de generar_datos.py)"
-    return {
+
+    archivos, anios, fiscales = {}, [], []
+    for anio in res["anios"]:
+        marcas = [_marca_periodo(m, b, incluir_detalle) for m in res["marcas"] for b in m["bloques"] if b["id"] == f"cal-{anio}"]
+        nombre = f"{anio}.json"
+        archivos[nombre] = {"tipo": "calendario", "anio": anio, "titulo": f"Año calendario {anio}",
+                            "esCorte": anio == res["anio_corte"], "forecastPendiente": anio in FORECAST_PENDIENTE,
+                            "avisoBO": AVISO_BO_ANIO_ANTERIOR if res["anio_corte"] and anio < res["anio_corte"] else None,
+                            "marcas": marcas}
+        claves = {x["clave"] for x in marcas}
+        anios.append({"anio": anio, "archivo": nombre, "esCorte": anio == res["anio_corte"],
+                      "forecastPendiente": anio in FORECAST_PENDIENTE,
+                      "marcas": [x["nombre"] for x in marcas],
+                      "conHoja": [x["nombre"] for x in marcas if x["bloque"]["origen"] == "excel"],
+                      "sinMovimientos": [m["nombre"] for m in res["marcas"] if m["clave"] not in claves]})
+    ids_fiscales = sorted({b["id"] for m in res["marcas"] for b in m["bloques"] if b["tipo"] == "fiscal"})
+    for fid in ids_fiscales:
+        pares = [(m, b) for m in res["marcas"] for b in m["bloques"] if b["id"] == fid]
+        b0 = pares[0][1]
+        ini, fin = b0["meses"][0], b0["meses"][11]
+        ini_idx, fin_idx = idx_mes(ini["anio"], ini["mes"]), idx_mes(fin["anio"], fin["mes"])
+        nombre = f'fiscal_{ini["anio"]}-{fin["anio"]}.json'
+        marcas = [_marca_periodo(m, b, incluir_detalle) for m, b in pares]
+        en_curso = ini_idx <= corte_idx <= fin_idx
+        archivos[nombre] = {"tipo": "fiscal", "id": fid[4:], "titulo": b0["titulo"], "ini": {"anio": ini["anio"], "mes": ini["mes"]},
+                            "fin": {"anio": fin["anio"], "mes": fin["mes"]}, "enCurso": en_curso, "forecastPendiente": False,
+                            "avisoBO": AVISO_BO_FISCAL_ANTERIOR if fin_idx < corte_idx else None, "marcas": marcas}
+        fiscales.append({"id": fid[4:], "archivo": nombre, "titulo": b0["titulo"],
+                         "etiqueta": f'{mes_corto(ini["anio"], ini["mes"])} – {mes_corto(fin["anio"], fin["mes"])}',
+                         "ini": {"anio": ini["anio"], "mes": ini["mes"]}, "fin": {"anio": fin["anio"], "mes": fin["mes"]},
+                         "enCurso": en_curso, "marcas": [x["nombre"] for x in marcas],
+                         "conHoja": [x["nombre"] for x in marcas if x["bloque"]["origen"] == "excel"]})
+
+    conciliacion = []
+    for m in res["marcas"]:
+        for b in m["bloques"]:
+            if b["ws"] is None:
+                continue
+            celdas = b.get("celdas") or []
+            conciliacion.append({"marca": m["nombre"], "clave": m["clave"], "moneda": m["moneda"], "hoja": b["hoja"],
+                                 "id": b["id"], "tipo": b["tipo"], "titulo": b["titulo"], "c0": b["c0"],
+                                 "forecastPendiente": bool(b.get("forecastPendiente")),
+                                 "conc": _ocultar_forecast_conc(b["conc"]) if b.get("forecastPendiente") else b["conc"],
+                                 "celdas": {"n": len(celdas), "ok": sum(1 for i in celdas if i["ok"]),
+                                            "fallas": [i for i in celdas if not i["ok"]]}})
+
+    index = {
         "meta": {
             "archivo": res["ruta"].name,
             "fechaArchivo": fecha_txt(res["fecha_archivo"]),
@@ -1379,7 +1703,11 @@ def serializar(res: dict, incluir_detalle: bool = INCLUIR_DETALLE, cambios: dict
             "hojas": {"facturacion": HOJA_FACTURACION, "bo": HOJA_BO, "moneda": HOJA_MONEDA},
             "fact": {"hoja": res["t_f"]["nombre"], "filas": len(res["t_f"]["filas"]), "corte": fecha_txt(res["corte_f"])},
             "bo": {"hoja": res["t_b"]["nombre"], "filas": len(res["t_b"]["filas"]), "corte": fecha_txt(res["corte_b"])},
-            "corte": fecha_txt(res["corte"]),
+            "corte": fecha_txt(corte),
+            "anioCorte": res["anio_corte"],
+            "anioDefecto": res["anio_corte"],
+            "forecastPendiente": sorted(FORECAST_PENDIENTE),
+            "textos": {"avisoBO": AVISO_BO_ANIO_ANTERIOR, "avisoBOFiscal": AVISO_BO_FISCAL_ANTERIOR, "rotuloApp": ROTULO_APP},
             "tolerancia": {"monto": TOLERANCIA_MONTO, "pct": TOLERANCIA_PCT},
             "categorias": CATEGORIAS, "sinCategoria": SIN_CATEGORIA,
         },
@@ -1388,9 +1716,16 @@ def serializar(res: dict, incluir_detalle: bool = INCLUIR_DETALLE, cambios: dict
         "ocultas": res["ocultas"],
         "parametros": {"pares": {v["par"]: {"tc": v["tc"], "celda": v["celda"]} for v in res["params"]["pares"].values()},
                        "marcas": [{"marca": p["marca"], "moneda": p["moneda"]} for p in res["params"]["lista_marcas"]]},
-        "marcas": [_serializar_marca(m, incluir_detalle) for m in res["marcas"]],
+        "anios": anios,
+        "fiscales": fiscales,
+        "marcas": [{"clave": m["clave"], "nombre": m["nombre"], "moneda": m["moneda"], "hojas": m["hojas"],
+                    "tieneFiscal": m["tieneFiscal"], "fiscales": [b["id"][4:] for b in m["bloques"] if b["tipo"] == "fiscal"]}
+                   for m in res["marcas"]],
+        "conciliacion": conciliacion,
+        "cuadre": res["cuadre"],
         "cambios": cambios,
     }
+    return {"index": index, "archivos": archivos}
 
 
 def procesar_libro(ruta: Path | str, incluir_detalle: bool = INCLUIR_DETALLE, permitir_sin_categoria: bool = False) -> dict:
@@ -1408,25 +1743,53 @@ def _redondear(v):
     return v
 
 
+def escribir_datos(datos: dict, carpeta: Path = CARPETA_DATOS) -> list[Path]:
+    """Escribe index.json y los JSON de cada período; borra los JSON de una corrida anterior."""
+    carpeta.mkdir(parents=True, exist_ok=True)
+    for p in carpeta.glob("*.json"):
+        p.unlink()
+    escritos = []
+    for nombre, contenido in {"index.json": datos["index"], **datos["archivos"]}.items():
+        ruta = carpeta / nombre
+        with open(ruta, "w", encoding="utf-8") as f:
+            json.dump(_redondear(contenido), f, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        escritos.append(ruta)
+    return escritos
+
+
 # ──────────────────────────────────────────────────────────────────────
 # SALIDA POR CONSOLA
 # ──────────────────────────────────────────────────────────────────────
 
-def imprimir_conciliacion(datos: dict) -> None:
-    for m in datos["marcas"]:
+def imprimir_conciliacion(res: dict) -> None:
+    for m in res["marcas"]:
         for b in m["bloques"]:
-            print(f'\n## {m["nombre"]} ({m["moneda"]}) · {b["titulo"]}')
-            for e in b["errores"]:
-                print(f"  ✕ {e}")
+            if b["ws"] is None:
+                continue
+            celdas = b["celdas"]
+            print(f'\n## {m["nombre"]} ({m["moneda"]}) · {b["titulo"]} · hoja "{b["hoja"]}"'
+                  f'{" · forecast pendiente" if b.get("forecastPendiente") else ""} · '
+                  f'{sum(1 for i in celdas if i["ok"])}/{len(celdas)} celdas cuadran')
             for it in b["conc"]:
                 fmt = (lambda v: "—" if v is None else fmt_cl(v * 100, 1) + "%") if it["tipo"] == "pct" else (lambda v: "—" if v is None else fmt_cl(v))
                 ex = "no numérica" if it["excelNoNumerico"] else fmt(it["excel"] if it["excel"] is not None else 0.0)
-                print(f'  {"✔" if it["ok"] else "✕"} {it["concepto"]:<42} {it["celda"]:<18} excel={ex:>15} app={fmt(it["app"]):>15}'
+                print(f'  {"✔" if it["ok"] else "✕"} {it["concepto"]:<42} {it["celda"]:<22} excel={ex:>15} app={fmt(it["app"]):>15}'
                       + ("" if it["ok"] else f'   dif={it["dif"]}'))
 
 
+def imprimir_cuadre(res: dict) -> None:
+    anios = [str(a) for a in res["anios"]]
+    print("\nControl de cuadre (suma de los años = total de la base):")
+    print("  " + " | ".join(["Marca", *[f"Fact {a}" for a in anios], "Σ años", "Base", *[f"BO {a}" for a in anios], "Σ años", "Base", ""]))
+    for c in res["cuadre"]:
+        f = [fmt_monto(round(c["anios"].get(a, {}).get("fact", 0.0), 2)) if a in c["anios"] else "—" for a in anios]
+        b = [fmt_monto(round(c["anios"].get(a, {}).get("bo", 0.0), 2)) if a in c["anios"] else "—" for a in anios]
+        print("  " + " | ".join([f'{c["marca"]} ({c["moneda"]})', *f, fmt_monto(round(c["sumaFact"], 2)), fmt_monto(round(c["baseFact"], 2)),
+                                 *b, fmt_monto(round(c["sumaBO"], 2)), fmt_monto(round(c["baseBO"], 2)), "✔" if c["ok"] else "✕"]))
+
+
 def main(argv: list[str]) -> int:
-    ap = argparse.ArgumentParser(description="Genera docs/datos_cumplimiento.json desde el Excel de data/raw/.")
+    ap = argparse.ArgumentParser(description="Genera docs/datos/ (index.json y un JSON por año) desde el Excel de data/raw/.")
     ap.add_argument("--permitir-sin-categoria", action="store_true",
                     help="continuar aunque haya documentos de marcas visibles sin categoría estándar (queda como advertencia en el panel)")
     args = ap.parse_args(argv[1:])
@@ -1449,13 +1812,14 @@ def main(argv: list[str]) -> int:
         print(f'  [{p["nivel"]}] {p["titulo"]}')
         for linea in p.get("filas") or ([p["detalle"]] if p.get("detalle") else []):
             print(f"           {linea}")
-    datos = serializar(res, INCLUIR_DETALLE, None, sel["avisos"])
-    imprimir_conciliacion(datos)
-    print(f'\nConciliación: {r["ok"]}/{r["comparaciones"]} cuadran · {r["diferencias"]} diferencias · '
+    imprimir_conciliacion(res)
+    imprimir_cuadre(res)
+    print(f'\nConciliación: {r["ok"]}/{r["comparaciones"]} celdas cuadran en {r["bloquesConHoja"]} bloques con hoja '
+          f'({r["bloquesApp"]} períodos calculados por la app, sin hoja) · {r["diferencias"]} diferencias · '
           f'{r["errores"]} errores ({r["erroresBloqueantes"]} bloqueantes) · {r["avisos"]} avisos')
 
     if r["diferencias"] or r["erroresBloqueantes"]:
-        print(f"\nERROR: hay validaciones que no cuadran. NO se escribió {SALIDA_JSON}.", file=sys.stderr)
+        print(f"\nERROR: hay validaciones que no cuadran. NO se escribió {CARPETA_DATOS}/.", file=sys.stderr)
         return 1
 
     # Comparación contra la versión anterior
@@ -1487,10 +1851,10 @@ def main(argv: list[str]) -> int:
             cambios = resumen_cambios_json(cmp)
 
     datos = serializar(res, INCLUIR_DETALLE, cambios, sel["avisos"])
-    SALIDA_JSON.parent.mkdir(parents=True, exist_ok=True)
-    with open(SALIDA_JSON, "w", encoding="utf-8") as f:
-        json.dump(_redondear(datos), f, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    print(f"\nOK: {SALIDA_JSON} ({SALIDA_JSON.stat().st_size / 1024:,.0f} KB, detalle {'incluido' if INCLUIR_DETALLE else 'omitido'}).")
+    escritos = escribir_datos(datos)
+    print(f"\nOK: {CARPETA_DATOS}/ (detalle {'incluido' if INCLUIR_DETALLE else 'omitido'}):")
+    for p in escritos:
+        print(f"   {p.name:<26} {p.stat().st_size / 1024:>7,.0f} KB")
     return 0
 
 

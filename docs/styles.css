@@ -423,3 +423,19 @@ p.problema { margin: 0 0 8px; display: block; }
 }
 .tabla-vx .tag-parcial { font-size: 0.6rem; padding: 0 4px; margin-top: 2px; text-transform: none; letter-spacing: 0; }
 .tabla-vx abbr { text-decoration: none; }
+
+/* ---------- Selector de año (cabecera) y textos por año ---------- */
+.sel-anio { display: inline-flex; align-items: center; gap: 6px; font-size: 0.78rem; font-weight: 700; color: var(--ink-3); text-transform: uppercase; letter-spacing: 0.03em; }
+.sel-anio select { font-size: 0.95rem; font-weight: 700; color: var(--ink-1); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; background: var(--surface); text-transform: none; }
+.aviso-bo { margin: 0 0 16px; padding: 10px 14px; border-radius: var(--radius); background: var(--aviso-bg); border: 1px solid var(--aviso-line); font-weight: 550; }
+.tag-hoja { background: var(--st-verde-bg); color: var(--st-verde-ink); border-color: transparent; }
+.vx-app .tag-app { white-space: normal; }
+.tabla-cuadre td, .tabla-cuadre th { white-space: nowrap; }
+@media (max-width: 720px) {
+  .acciones { width: 100%; justify-content: flex-end; }
+  .sel-anio { margin-right: auto; }
+}
+.acciones { align-items: center; }
+/* Los textos solo para lector de pantalla (.sr, position: absolute) dentro de tablas con scroll deben recortarse
+   con la tabla: sin esto, en celular estiran la página (chips "—" de períodos sin forecast). */
+.vx-wrap, .tabla-wrap { position: relative; }

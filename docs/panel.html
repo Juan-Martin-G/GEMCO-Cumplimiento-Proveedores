@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <!-- connect-src 'self': el panel solo lee datos_cumplimiento.json de su propio sitio. -->
+  <!-- connect-src 'self': el panel solo lee los JSON de datos/ de su propio sitio. -->
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; form-action 'none'; base-uri 'none'; object-src 'none'">
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex, nofollow">
@@ -29,6 +29,7 @@
         <button type="button" role="tab" data-ir="metodo" aria-selected="false">Cómo se calcula</button>
       </nav>
       <div class="acciones">
+        <label class="sel-anio" id="sel-anio-wrap" hidden><span>Año</span><select id="sel-anio" aria-label="Año de los datos"></select></label>
         <button type="button" id="btn-tema" class="btn-icono" aria-label="Cambiar tema">☾</button>
         <button type="button" id="btn-salir" class="btn-sec" title="">Cerrar sesión</button>
       </div>
@@ -54,7 +55,7 @@
       <section id="vista-metodo" class="vista" hidden>
         <div class="encabezado-vista"><div>
           <h1>Cómo se calcula</h1>
-          <p class="sub">Cada métrica replica una fórmula del Excel, salvo el cumplimiento YTD, que es nuevo. Los cálculos los hace <code>generar_datos.py</code> a partir del Excel y el panel solo los muestra.</p>
+          <p class="sub">Cada métrica replica una fórmula del Excel, salvo el cumplimiento YTD, que es nuevo. Los cálculos los hace <code>generar_datos.py</code> a partir del Excel y el panel solo los muestra. El selector <strong>Año</strong> de la cabecera cambia el año del Resumen y de la Ficha (también se puede abrir con <code>?anio=2025</code> en la dirección); Conciliación y Cambios no dependen del año.</p>
         </div></div>
 
         <section class="panel">
@@ -82,8 +83,17 @@
                   <td>Filas 11–15 (BO) y 19–23 (facturación); columna S = % de participación. Los totales de las filas 15 y 23 suman solo las 4 categorías estándar.</td></tr>
                 <tr><th scope="row">Año fiscal USA</th>
                   <td>Misma lógica con los pares año/mes de las filas 1–2 del bloque fiscal. Se detecta buscando "Item" en la fila 2 a la derecha de la columna S.</td>
-                  <td>Pentax y Durr Dental: columnas U–AL · G-Flex: V–AM</td></tr>
-                <tr><th scope="row">Fecha de corte</th><td>Máxima fecha de cada BBDD ("Fecha de contabilización" y "Fecha OC"). Se muestran ambas arriba.</td><td>—</td></tr>
+                  <td>Pentax y Durr Dental: columnas U–AL · G-Flex: V–AM. Los años fiscales sin bloque en el Excel (desde el primero completo de la base hasta el en curso) se calculan por la app.</td></tr>
+                <tr><th scope="row">Fecha de corte</th><td>Máxima fecha de cada BBDD ("Fecha de contabilización" y "Fecha OC"). Se muestran ambas arriba. El año por defecto del selector es el de la fecha de corte más reciente.</td><td>—</td></tr>
+                <tr><th scope="row">Años con y sin hoja</th>
+                  <td>Los años salen de las fechas de las BBDD. Si la marca tiene hoja de ese año (A1 = marca, fila 1 = año), el año se concilia celda por celda contra esa hoja. Si no, se calcula con la misma lógica y se rotula <span class="tag tag-app">Calculada por la app (sin hoja de referencia en el Excel)</span>, sin forecast.</td>
+                  <td>Una hoja por marca y año (p. ej. <code>Steelco</code> = 2026 y <code>Steelco 2025</code>). Un bloque fiscal copiado en dos hojas se concilia una sola vez.</td></tr>
+                <tr><th scope="row">Forecast pendiente</th>
+                  <td>Años cuyo forecast del Excel aún no es el definitivo (constante <code>FORECAST_PENDIENTE</code> al inicio de generar_datos.py). El panel muestra "Forecast pendiente" y "—" en el cumplimiento; la hoja se concilia igual.</td><td>Fila 6 de la hoja del año</td></tr>
+                <tr><th scope="row">Backorder de años anteriores</th>
+                  <td>La BBDD de BO solo tiene lo que está abierto hoy. En un año anterior, el backorder corresponde a OC de ese año que siguen pendientes hoy, no al BO que existía en ese momento.</td><td>Fila 4 (mismo SUMIFS por Año OC)</td></tr>
+                <tr><th scope="row">Control de cuadre</th>
+                  <td>Por marca, la suma de los años = total de la base, en facturación y en BO. Si no cuadra, no se publica.</td><td>—</td></tr>
               </tbody>
             </table>
           </div>

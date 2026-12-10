@@ -1,11 +1,14 @@
 /*
  * Cumplimiento de proveedores · GEMCO — panel
- * Lee los datos precalculados por generar_datos.py (datos_cumplimiento.json).
+ * Lee los datos precalculados por generar_datos.py (carpeta datos/):
+ *   datos/index.json          → metadatos, validaciones, conciliación, cuadre, cambios y lista de años
+ *   datos/<año>.json          → año calendario (se descarga al elegir el año)
+ *   datos/fiscal_<a>-<b>.json → año fiscal USA (se descarga al elegirlo en la ficha)
  *
  * Estructura:
  *   CONFIG → parámetros de presentación (semáforo, formato)
  *   Util   → utilidades de meses y celdas
- *   Datos  → carga del JSON y adaptación al modelo que usa la interfaz
+ *   Datos  → carga de los JSON (lazy, con caché) y adaptación al modelo que usa la interfaz
  *   UI     → vistas, gráficos y tablas
  */
 'use strict';
@@ -17,7 +20,9 @@ const CONFIG = {
   //   cumplimiento ≥ verdeDesde                 → verde
   //   sin forecast                              → gris
   semaforo: { amarilloDesde: 0.80, verdeDesde: 1.00 },
-  archivoDatos: 'datos_cumplimiento.json',
+  carpetaDatos: 'datos/',
+  archivoIndice: 'index.json',
+  claveAnio: 'cumpl_anio',          // localStorage: último año elegido
   locale: 'es-CL',
 };
 
@@ -55,24 +60,9 @@ const Util = (() => {
 /* ===================================================================== */
 
 const Datos = (() => {
-  // Convierte el JSON al modelo que usa la interfaz (fechas como Date, filas de detalle por bloque).
+  // index.json → modelo base de la interfaz (fechas como Date).
   function adaptar(j) {
     const m = j.meta;
-    const filaF = r => ({ ...r, fecha: Util.fecha(r.fecha) });
-    const marcas = j.marcas.map(mc => {
-      const facturas = mc.detalle ? mc.detalle.facturas.map(filaF) : [];
-      const bo = mc.detalle ? mc.detalle.bo.map(filaF) : [];
-      const bloques = mc.bloques.map(b => {
-        if (b.calc) {
-          const periodo = new Set(b.meses.map(x => `${x.anio}|${x.mes}`));
-          const enPeriodo = r => periodo.has(`${r.anio}|${r.mes}`);
-          b.calc.filasF = facturas.filter(enPeriodo);
-          b.calc.filasB = bo.filter(enPeriodo);
-        }
-        return b;
-      });
-      return { ...mc, bloques, boTodas: bo };
-    });
     return {
       meta: m,
       archivo: m.archivo,
@@ -84,31 +74,63 @@ const Datos = (() => {
       tolerancia: m.tolerancia,
       categorias: m.categorias,
       sinCategoria: m.sinCategoria,
+      textos: m.textos,
       fact: { nombre: m.fact.hoja, filas: m.fact.filas, corte: Util.fecha(m.fact.corte) },
       bo: { nombre: m.bo.hoja, filas: m.bo.filas, corte: Util.fecha(m.bo.corte) },
       corte: Util.fecha(m.corte),
+      anioCorte: m.anioCorte,
+      anioDefecto: m.anioDefecto,
       parametros: j.parametros,
       problemas: j.problemas,
       resumen: j.resumen,
       ocultas: j.ocultas,
-      marcas,
+      anios: j.anios,
+      fiscales: j.fiscales,
+      marcas: j.marcas,
+      conciliacion: j.conciliacion,
+      cuadre: j.cuadre,
     };
   }
 
-  async function cargar() {
+  // <año>.json o fiscal_<a>-<b>.json → filas de detalle con fechas como Date, dentro de cada bloque.
+  function adaptarPeriodo(j) {
+    const filaF = r => ({ ...r, fecha: Util.fecha(r.fecha) });
+    j.marcas.forEach(mc => {
+      const c = mc.bloque.calc;
+      c.filasF = mc.detalle ? mc.detalle.facturas.map(filaF) : [];
+      c.filasB = mc.detalle ? mc.detalle.bo.map(filaF) : [];
+    });
+    return j;
+  }
+
+  async function bajar(archivo) {
+    const url = CONFIG.carpetaDatos + archivo;
     let resp;
     try {
-      resp = await fetch(CONFIG.archivoDatos, { cache: 'no-store' });
+      resp = await fetch(url, { cache: 'no-store' });
     } catch (e) {
       throw new Error(location.protocol === 'file:'
         ? 'Abriste el panel como archivo local: el navegador no permite leer el JSON así. Usa un servidor local (python -m http.server -d docs) o la página publicada.'
-        : `No se pudo descargar ${CONFIG.archivoDatos} (${e.message}).`);
+        : `No se pudo descargar ${url} (${e.message}).`);
     }
-    if (!resp.ok) throw new Error(`No se pudo descargar ${CONFIG.archivoDatos} (HTTP ${resp.status}). ¿Se corrió generar_datos.py y se hizo push?`);
-    return adaptar(await resp.json());
+    if (!resp.ok) throw new Error(`No se pudo descargar ${url} (HTTP ${resp.status}). ¿Se corrió generar_datos.py y se hizo push?`);
+    return resp.json();
   }
 
-  return { cargar, adaptar };
+  const cache = {};
+  // Carga perezosa: cada período se descarga una sola vez (si falla, se reintenta la próxima vez).
+  function cargarPeriodo(archivo) {
+    if (!cache[archivo]) {
+      cache[archivo] = bajar(archivo).then(adaptarPeriodo).catch(e => { delete cache[archivo]; throw e; });
+    }
+    return cache[archivo];
+  }
+
+  async function cargar() {
+    return adaptar(await bajar(CONFIG.archivoIndice));
+  }
+
+  return { cargar, adaptar, cargarPeriodo };
 })();
 
 
@@ -119,10 +141,13 @@ const Datos = (() => {
 const UI = (() => {
   let modelo = null;
   const estado = {
-    vista: 'resumen', marca: null, bloque: 0,
+    vista: 'resumen', anio: null, marca: null,        // marca = clave (A1 normalizado)
+    modo: 'calendario', fiscal: null,                 // ficha: año calendario o fiscal (id "2025-2026")
     soloForecast: false, orden: { k: 'ytd', dir: -1 },
-    soloDif: false, boFuera: false, soloRevisar: false,
+    soloDif: false, soloRevisar: false,
   };
+  const periodos = {};        // archivo → datos del período ya descargados
+  let turno = 0;              // evita pintar una vista vieja si se cambia de año mientras se descarga
   const charts = {};
 
   const $ = (s, r = document) => r.querySelector(s);
@@ -165,29 +190,60 @@ const UI = (() => {
 
   const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
 
+  /* ---------- Período (año calendario / fiscal) ---------- */
+  const anioBloque = b => b.meses[0].anio;
+  const textoPendiente = b => `Forecast pendiente: el forecast de ${b.tipo === 'calendario' ? anioBloque(b) : b.titulo} cargado en el Excel aún no es el definitivo, así que no se muestra ni se calcula el cumplimiento ("—"). La conciliación de la hoja se hace igual.`;
+  const etiquetaOrigen = b => (b.hoja
+    ? `<span class="tag tag-hoja" data-tip="${esc(`Conciliada celda a celda contra la hoja "${b.hoja.trim()}" del Excel`)}">hoja ${esc(b.hoja.trim())}</span>`
+    : `<span class="tag tag-app" data-tip="${esc(modelo.textos.rotuloApp)}">calculada por la app</span>`);
+  // Aviso de BO de años anteriores (el BO es el pendiente HOY de las OC de ese período).
+  const avisoBO = periodo => (periodo && periodo.avisoBO
+    ? `<p class="aviso-bo" role="note"><span aria-hidden="true">ⓘ</span> ${esc(periodo.avisoBO)}</p>` : '');
+  const infoAnio = a => modelo.anios.find(x => x.anio === a);
+  const archivoAnio = a => (infoAnio(a) || {}).archivo;
+  const infoFiscal = id => modelo.fiscales.find(f => f.id === id);
+  const fiscalesMarca = clave => {
+    const mi = modelo.marcas.find(m => m.clave === clave);
+    return mi ? modelo.fiscales.filter(f => mi.fiscales.includes(f.id)) : [];
+  };
+  // Año fiscal por defecto para el año elegido: el que termina ese año; si no existe, el más cercano.
+  function fiscalPorDefecto(clave, anio) {
+    const fs = fiscalesMarca(clave);
+    if (!fs.length) return null;
+    const exacto = fs.find(f => f.fin.anio === anio) || fs.find(f => f.ini.anio === anio);
+    if (exacto) return exacto.id;
+    return (anio < fs[0].ini.anio ? fs[0] : fs[fs.length - 1]).id;
+  }
+
   /* ---------- Textos de origen (tooltips) ---------- */
   function descPeriodo(b) {
     const ini = b.meses[0], fin = b.meses[11];
     return b.tipo === 'calendario' ? `Año=${ini.anio}` : `${Util.mesCorto(ini.anio, ini.mes)} a ${Util.mesCorto(fin.anio, fin.mes)} (pares Año/Mes de las filas 1–2)`;
   }
+  // Referencia a la celda de la hoja de marca (null si el período no tiene hoja en el Excel).
   function refTotal(marca, b, fila) {
-    return `${Util.refHoja(marca.hoja)}!${Util.colLetra(b.c0 + Util.LAYOUT.total)}${fila}`;
+    if (!b.hoja) return null;
+    return `${Util.refHoja(b.hoja)}!${Util.colLetra(b.c0 + Util.LAYOUT.total)}${fila}`;
   }
-  function textoConversion(marca) {
-    if (!marca.convierte) return '';
-    const pares = marca.paresConversion.map(p => `${p.orig}>${p.dest} × ${fmtTC(p.tc)}`);
+  const equivale = (marca, b, fila) => {
+    const r = refTotal(marca, b, fila);
+    return r ? ` · equivale a ${r}` : ` · ${modelo.textos.rotuloApp}`;
+  };
+  function textoConversion(marca, b) {
+    if (!b.convierte) return '';
+    const pares = b.paresConversion.map(p => `${p.orig}>${p.dest} × ${fmtTC(p.tc)}`);
     return `\nIncluye documentos convertidos a ${marca.moneda} (${pares.join(', ')}, TC de "${modelo.hojas.moneda}"). Ver recuadro "Conversión de moneda".`;
   }
   function origen(marca, b, campo) {
     const p = descPeriodo(b);
-    const conv = textoConversion(marca);
+    const conv = textoConversion(marca, b);
     const T = Util.colLetra(b.c0 + Util.LAYOUT.total);
     switch (campo) {
-      case 'fact': return `Σ ${modelo.hojas.facturacion} col 'Total moneda marca' | Proveedor=${marca.nombre}, ${p} · equivale a ${refTotal(marca, b, 3)}${conv}`;
-      case 'bo': return `Σ ${modelo.hojas.bo} col 'Total moneda marca' | Marca=${marca.nombre}, Año OC y Mes de la fecha OC, ${p} · equivale a ${refTotal(marca, b, 4)}\nSolo OC del período: BO de OC de otros años no entra, igual que en el Excel. Filas con Cantidad pdte = 0 suman 0.${conv}`;
-      case 'factbo': return `Facturación + Backorder · equivale a ${refTotal(marca, b, 5)}${conv}`;
-      case 'fc': return `Celda Total del Forecast (fila 6, input manual) · ${refTotal(marca, b, 6)}`;
-      case 'cumpl': return `Fact+BO total / Forecast total · equivale a ${refTotal(marca, b, 7)} = IFERROR(${T}5/${T}6,0)\nCompara lo acumulado contra los 12 meses de forecast.`;
+      case 'fact': return `Σ ${modelo.hojas.facturacion} col 'Total moneda marca' | Proveedor=${marca.nombre}, ${p}${equivale(marca, b, 3)}${conv}`;
+      case 'bo': return `Σ ${modelo.hojas.bo} col 'Total moneda marca' | Marca=${marca.nombre}, Año OC y Mes de la fecha OC, ${p}${equivale(marca, b, 4)}\nSolo OC del período: BO de OC de otros años no entra, igual que en el Excel. Filas con Cantidad pdte = 0 suman 0.${conv}`;
+      case 'factbo': return `Facturación + Backorder${equivale(marca, b, 5)}${conv}`;
+      case 'fc': return b.forecastPendiente ? textoPendiente(b) : `Celda Total del Forecast (fila 6, input manual) · ${refTotal(marca, b, 6) || 'sin hoja'}`;
+      case 'cumpl': return b.forecastPendiente ? textoPendiente(b) : `Fact+BO total / Forecast total${b.hoja ? ` · equivale a ${refTotal(marca, b, 7)} = IFERROR(${T}5/${T}6,0)` : ''}\nCompara lo acumulado contra los 12 meses de forecast.`;
       case 'ytd': {
         const y = b.calc.ytd;
         if (!y.hasta) return 'Calculada por la app: el período aún no comienza a la fecha de corte.';
@@ -261,10 +317,13 @@ const UI = (() => {
     const st = $('#estado-carga');
     try {
       modelo = await Datos.cargar();
-      estado.marca = modelo.marcas[0].hoja;
+      estado.marca = modelo.marcas[0].clave;
+      estado.anio = anioInicial();
+      guardarAnio(estado.anio);
       $('#carga').hidden = true;
       $('#app').hidden = false;
       $('#tabs').hidden = false;
+      renderSelectorAnio();
       renderMeta();
       irA(estado.vista);
     } catch (err) {
@@ -272,6 +331,40 @@ const UI = (() => {
       st.className = 'estado-carga error';
       st.textContent = err.message;
     }
+  }
+
+  /* ---------- Selector de año (global, en la cabecera) ---------- */
+  // Prioridad: ?anio= en la URL → último año elegido (localStorage) → año de la fecha de corte más reciente.
+  function anioInicial() {
+    const validos = modelo.anios.map(a => a.anio);
+    const desdeUrl = Number(new URLSearchParams(location.search).get('anio'));
+    if (validos.includes(desdeUrl)) return desdeUrl;
+    let guardado = null;
+    try { guardado = Number(localStorage.getItem(CONFIG.claveAnio)); } catch (e) { /* sin almacenamiento */ }
+    if (validos.includes(guardado)) return guardado;
+    return validos.includes(modelo.anioDefecto) ? modelo.anioDefecto : validos[validos.length - 1];
+  }
+  function guardarAnio(a) {
+    try { localStorage.setItem(CONFIG.claveAnio, String(a)); } catch (e) { /* sin almacenamiento */ }
+    try {
+      const u = new URL(location.href);
+      u.searchParams.set('anio', String(a));
+      history.replaceState(history.state, '', u);
+    } catch (e) { /* URL no modificable (p. ej. file://) */ }
+  }
+  function renderSelectorAnio() {
+    const sel = $('#sel-anio');
+    sel.innerHTML = [...modelo.anios].reverse().map(a => `<option value="${a.anio}" ${a.anio === estado.anio ? 'selected' : ''}>${a.anio}</option>`).join('');
+    $('#sel-anio-wrap').hidden = false;
+    sel.addEventListener('change', () => cambiarAnio(Number(sel.value)));
+  }
+  function cambiarAnio(a) {
+    if (a === estado.anio) return;
+    estado.anio = a;
+    estado.fiscal = fiscalPorDefecto(estado.marca, a);
+    guardarAnio(a);
+    $('#sel-anio').value = String(a);
+    renderVista();
   }
 
   /* ---------- Cabecera de datos + banner ---------- */
@@ -310,9 +403,35 @@ const UI = (() => {
     renderVista();
     window.scrollTo({ top: 0 });
   }
-  function renderVista() {
+  // Archivos de período que necesita la vista actual (Resumen: el año; Ficha: el año y, en modo fiscal, el año fiscal).
+  function archivosVista() {
+    if (estado.vista !== 'resumen' && estado.vista !== 'ficha') return [];
+    const arch = [archivoAnio(estado.anio)];
+    if (estado.vista === 'ficha') normalizarFicha();
+    if (estado.vista === 'ficha' && estado.modo === 'fiscal') {
+      const f = infoFiscal(estado.fiscal);
+      if (f) arch.push(f.archivo);
+    }
+    return arch.filter(Boolean);
+  }
+  async function renderVista() {
     Object.keys(charts).forEach(k => { charts[k].destroy(); delete charts[k]; });
     if (!modelo) return;
+    const miTurno = ++turno;
+    const faltan = archivosVista().filter(a => !periodos[a]);
+    if (faltan.length) {
+      const v = $(`#vista-${estado.vista}`);
+      v.innerHTML = `<p class="estado-carga" role="status">Cargando ${esc(estado.anio)}…</p>`;
+      try {
+        const datos = await Promise.all(faltan.map(a => Datos.cargarPeriodo(a)));
+        faltan.forEach((a, i) => { periodos[a] = datos[i]; });
+      } catch (err) {
+        console.error(err);
+        if (miTurno === turno) v.innerHTML = `<p class="estado-carga error">${esc(err.message)}</p>`;
+        return;
+      }
+      if (miTurno !== turno) return;
+    }
     if (typeof Chart !== 'undefined') {
       Chart.defaults.font.family = css('--font');
       Chart.defaults.color = css('--ink-2');
@@ -365,15 +484,15 @@ const UI = (() => {
   const sinChart = () => typeof Chart === 'undefined';
 
   /* ---------- Vista Resumen ---------- */
-  function filasResumen() {
-    return modelo.marcas.map(m => {
-      const b = m.bloques[0];
+  function filasResumen(periodo) {
+    return periodo.marcas.map(m => {
+      const b = m.bloque;
       const c = b.calc;
-      if (!c) return { m, nombre: m.nombre, moneda: m.moneda, error: true };
       return { m, nombre: m.nombre, moneda: m.moneda, fact: c.total.fact, bo: c.total.bo, factbo: c.total.factbo,
         fc: c.tieneForecast ? c.total.fc : null, cumpl: c.total.cumpl, ytd: c.ytd.cumpl, trims: c.trims, b };
     });
   }
+  const textoForecast = r => (r.b.forecastPendiente ? `<span class="muted" data-tip="${esc(textoPendiente(r.b))}">Forecast pendiente</span>` : '<span class="muted">sin forecast</span>');
 
   function miniBarras(r) {
     if (!r.trims) return '';
@@ -388,7 +507,9 @@ const UI = (() => {
 
   function renderResumen() {
     const v = $('#vista-resumen');
-    let filas = filasResumen();
+    const periodo = periodos[archivoAnio(estado.anio)];
+    const ia = infoAnio(estado.anio);
+    let filas = filasResumen(periodo);
     const total = filas.length;
     const conFc = filas.filter(r => r.fc != null);
     const cuenta = e => conFc.filter(r => semaforo(r.ytd) === e).length;
@@ -403,22 +524,29 @@ const UI = (() => {
       if (y == null) return -1;
       return dir * (x - y);
     });
-    const mesCorte = corte ? Util.MESES[corte.getMonth()] : '';
+    const anio = periodo.anio;
+    const esCorte = periodo.esCorte;
+    const mesCorte = !esCorte ? 'diciembre' : corte ? Util.MESES[corte.getMonth()] : '';
     const cols = [
       ['nombre', 'Marca', 'text'], ['moneda', 'Moneda', 'text'], ['fact', 'Facturación', 'num'], ['bo', 'BO abierto', 'num'],
       ['factbo', 'Fact + BO', 'num'], ['fc', 'Forecast anual', 'num'], ['cumpl', 'Cumpl. anual (Excel)', 'num'],
       ['ytd', 'Cumpl. YTD (app)', 'num'],
     ];
-    const anio = modelo.marcas[0].bloques[0].meses[0].anio;
+    const sinFcTxt = periodo.forecastPendiente
+      ? `<p class="vacio">Forecast pendiente: el forecast de ${esc(anio)} cargado en el Excel aún no es el definitivo, así que no se muestra el cumplimiento ("—").</p>`
+      : `<p class="vacio">Ninguna marca tiene forecast en ${esc(anio)}: se muestran solo Facturación y BO.</p>`;
     v.innerHTML = `
       <div class="encabezado-vista">
         <div>
           <h1>Resumen ${esc(anio)}</h1>
-          <p class="sub">Año calendario por marca, cada una en su moneda. Entre marcas solo se comparan porcentajes y conteos.</p>
+          <p class="sub">Año calendario por marca, cada una en su moneda. Entre marcas solo se comparan porcentajes y conteos.
+            ${ia.conHoja.length === total ? '' : `${ia.conHoja.length} de ${total} marcas tienen hoja de ${esc(anio)} en el Excel; las demás están <span class="tag tag-app" data-tip="${esc(modelo.textos.rotuloApp)}">calculadas por la app</span>.`}
+            ${ia.sinMovimientos.length ? ` Sin facturas ni BO en ${esc(anio)}: ${esc(ia.sinMovimientos.join(', '))}.` : ''}</p>
         </div>
       </div>
+      ${avisoBO(periodo)}
       <div class="stats">
-        <div class="stat"><span class="stat-v">${total}</span><span class="stat-k">marcas visibles</span></div>
+        <div class="stat"><span class="stat-v">${total}</span><span class="stat-k">marcas con datos</span></div>
         <div class="stat"><span class="stat-v">${conFc.length}</span><span class="stat-k">con forecast</span></div>
         <div class="stat"><span class="stat-v"><span class="dot dot-verde" aria-hidden="true">${ICONO.verde}</span>${cuenta('verde')}</span><span class="stat-k">YTD ${esc(etiquetaSemaforo('verde'))}</span></div>
         <div class="stat"><span class="stat-v"><span class="dot dot-amarillo" aria-hidden="true">${ICONO.amarillo}</span>${cuenta('amarillo')}</span><span class="stat-k">YTD ${esc(etiquetaSemaforo('amarillo'))}</span></div>
@@ -427,9 +555,9 @@ const UI = (() => {
       <section class="panel">
         <div class="panel-h">
           <h2>Cumplimiento por marca</h2>
-          <p class="nota">YTD (calculado por la app, enero a ${esc(mesCorte)} incluido) vs. anual del Excel (acumulado / 12 meses de forecast). Clic en una barra para abrir la ficha.</p>
+          <p class="nota">YTD (calculado por la app, enero a ${esc(mesCorte)} incluido${esCorte ? '' : ': año completo'}) vs. anual del Excel (acumulado / 12 meses de forecast). Clic en una barra para abrir la ficha.</p>
         </div>
-        ${conFc.length ? `<div class="chart-box" style="height:${Math.max(180, conFc.length * 64 + 60)}px"><canvas id="ch-resumen" aria-label="Gráfico de cumplimiento por marca"></canvas></div>` : '<p class="vacio">Ninguna marca tiene forecast.</p>'}
+        ${conFc.length ? `<div class="chart-box" style="height:${Math.max(180, conFc.length * 64 + 60)}px"><canvas id="ch-resumen" aria-label="Gráfico de cumplimiento por marca"></canvas></div>` : sinFcTxt}
       </section>
       <section class="panel">
         <div class="panel-h panel-h-fila">
@@ -446,14 +574,14 @@ const UI = (() => {
         <div class="tabla-wrap">
           <table class="tabla tabla-resumen">
             <thead><tr>${cols.map(([ck, cl, t]) => `<th scope="col" class="${t === 'num' ? 'n' : ''}" aria-sort="${ck === k ? (dir > 0 ? 'ascending' : 'descending') : 'none'}"><button type="button" data-orden="${ck}">${esc(cl)}${ck === k ? `<span aria-hidden="true">${dir > 0 ? ' ↑' : ' ↓'}</span>` : ''}</button></th>`).join('')}<th scope="col">Q1 – Q4</th></tr></thead>
-            <tbody>${filas.map(r => r.error ? `<tr><td data-l="Marca" class="marca-cel">${esc(r.nombre)}</td><td colspan="8" class="error-txt">Estructura de hoja inesperada. Ver Conciliación.</td></tr>` : `
-              <tr class="fila-click" data-marca="${esc(r.m.hoja)}" tabindex="0">
-                <td data-l="Marca" class="marca-cel"><span class="marca-n">${esc(r.nombre)}</span>${r.m.convierte ? `<span class="tag" data-tip="${esc(`Incluye documentos convertidos a ${r.moneda}.${textoConversion(r.m)}`)}">conv.</span>` : ''}</td>
+            <tbody>${filas.map(r => `
+              <tr class="fila-click" data-marca="${esc(r.m.clave)}" tabindex="0">
+                <td data-l="Marca" class="marca-cel"><span class="marca-n">${esc(r.nombre)}</span>${r.b.convierte ? `<span class="tag" data-tip="${esc(`Incluye documentos convertidos a ${r.moneda}.${textoConversion(r.m, r.b)}`)}">conv.</span>` : ''}${r.b.hoja ? '' : `<span class="tag tag-app" data-tip="${esc(modelo.textos.rotuloApp)}">app</span>`}</td>
                 <td data-l="Moneda">${esc(r.moneda)}</td>
                 <td data-l="Facturación" class="n" data-tip="${esc(origen(r.m, r.b, 'fact'))}">${fmt(r.fact)}</td>
                 <td data-l="BO abierto" class="n" data-tip="${esc(origen(r.m, r.b, 'bo'))}">${fmt(r.bo)}</td>
                 <td data-l="Fact + BO" class="n" data-tip="${esc(origen(r.m, r.b, 'factbo'))}">${fmt(r.factbo)}</td>
-                <td data-l="Forecast anual" class="n" data-tip="${esc(origen(r.m, r.b, 'fc'))}">${r.fc == null ? '<span class="muted">sin forecast</span>' : fmt(r.fc)}</td>
+                <td data-l="Forecast anual" class="n"${r.fc == null ? '' : ` data-tip="${esc(origen(r.m, r.b, 'fc'))}"`}>${r.fc == null ? textoForecast(r) : fmt(r.fc)}</td>
                 <td data-l="Cumpl. anual (Excel)" class="n">${chip(r.cumpl, origen(r.m, r.b, 'cumpl'))}</td>
                 <td data-l="Cumpl. YTD (app)" class="n">${chip(r.ytd, origen(r.m, r.b, 'ytd'))}</td>
                 <td data-l="Q1 – Q4">${r.fc == null ? '<span class="muted">—</span>' : miniBarras(r)}</td>
@@ -472,7 +600,7 @@ const UI = (() => {
       renderResumen();
     }));
     $$('.fila-click', v).forEach(tr => {
-      const abrir = () => { estado.marca = tr.dataset.marca; estado.bloque = 0; irA('ficha'); };
+      const abrir = () => { estado.marca = tr.dataset.marca; estado.modo = 'calendario'; irA('ficha'); };
       tr.addEventListener('click', e => { if (!e.target.closest('.info')) abrir(); });
       tr.addEventListener('keydown', e => { if (e.key === 'Enter') abrir(); });
     });
@@ -501,7 +629,7 @@ const UI = (() => {
             meta: { valor: 100, eje: 'x', color: css('--ink-2'), texto: '100%' },
             etiquetas: { color: css('--ink-2'), fmt: v => fmtPct(v / 100) },
           },
-          onClick: (e, els) => { if (els.length) { estado.marca = orden[els[0].index].m.hoja; estado.bloque = 0; irA('ficha'); } },
+          onClick: (e, els) => { if (els.length) { estado.marca = orden[els[0].index].m.clave; estado.modo = 'calendario'; irA('ficha'); } },
           onHover: (e, els) => { e.native.target.style.cursor = els.length ? 'pointer' : 'default'; },
         },
         plugins: [pluginMeta, pluginEtiquetas],
@@ -510,29 +638,52 @@ const UI = (() => {
   }
 
   /* ---------- Vista Ficha ---------- */
+  // Marca y bloque del período elegido (año calendario del selector global o año fiscal de la ficha).
+  function normalizarFicha() {
+    const mi = modelo.marcas.find(m => m.clave === estado.marca) || modelo.marcas[0];
+    estado.marca = mi.clave;
+    if (!mi.tieneFiscal) estado.modo = 'calendario';
+    if (estado.modo === 'fiscal' && !mi.fiscales.includes(estado.fiscal)) estado.fiscal = fiscalPorDefecto(mi.clave, estado.anio);
+    return mi;
+  }
+  function periodoFicha() {
+    const mi = normalizarFicha();
+    const archivo = estado.modo === 'fiscal' ? infoFiscal(estado.fiscal).archivo : archivoAnio(estado.anio);
+    const periodo = periodos[archivo];
+    const marca = periodo && periodo.marcas.find(m => m.clave === mi.clave);
+    return { mi, periodo, marca };
+  }
+
   function renderFicha() {
     const v = $('#vista-ficha');
-    const marca = modelo.marcas.find(m => m.hoja === estado.marca) || modelo.marcas[0];
-    estado.marca = marca.hoja;
-    if (estado.bloque >= marca.bloques.length) estado.bloque = 0;
-    const b = marca.bloques[estado.bloque];
-    const c = b.calc;
-    const mon = marca.moneda;
-
+    const { mi, periodo, marca } = periodoFicha();
+    const fiscales = fiscalesMarca(mi.clave);
+    const etiquetaFiscal = f => `${f.etiqueta}${f.conHoja.includes(mi.nombre) ? ' · hoja' : ' · app'}${f.enCurso ? ' · en curso' : ''}`;
     const selector = `
       <div class="ficha-tools">
         <label class="campo"><span>Marca</span>
-          <select id="sel-marca">${modelo.marcas.map(m => `<option value="${esc(m.hoja)}" ${m === marca ? 'selected' : ''}>${esc(m.nombre)}</option>`).join('')}</select>
+          <select id="sel-marca">${modelo.marcas.map(m => `<option value="${esc(m.clave)}" ${m === mi ? 'selected' : ''}>${esc(m.nombre)}</option>`).join('')}</select>
         </label>
-        ${marca.tieneFiscal ? `<div class="segmentado" role="group" aria-label="Período">${marca.bloques.map((bl, i) => `<button type="button" data-bloque="${i}" aria-pressed="${i === estado.bloque}">${bl.tipo === 'calendario' ? 'Año calendario' : 'Año fiscal USA'}</button>`).join('')}</div>` : ''}
+        ${mi.tieneFiscal ? `<div class="segmentado" role="group" aria-label="Período">
+            <button type="button" data-modo="calendario" aria-pressed="${estado.modo === 'calendario'}">Año calendario ${esc(estado.anio)}</button>
+            <button type="button" data-modo="fiscal" aria-pressed="${estado.modo === 'fiscal'}">Año fiscal USA</button>
+          </div>
+          ${estado.modo === 'fiscal' ? `<label class="campo"><span>Año fiscal</span>
+            <select id="sel-fiscal">${fiscales.map(f => `<option value="${esc(f.id)}" ${f.id === estado.fiscal ? 'selected' : ''}>${esc(etiquetaFiscal(f))}</option>`).join('')}</select>
+          </label>` : ''}` : ''}
       </div>`;
 
-    if (!c) {
-      v.innerHTML = `${selector}<div class="panel error-txt">La hoja "${esc(marca.hoja)}" (${esc(b.tipo)}) tiene una estructura inesperada: ${esc(b.errores.join(' '))}</div>`;
+    if (!marca) {
+      v.innerHTML = `${selector}<div class="encabezado-vista"><div><h1>${esc(mi.nombre)} <span class="moneda-chip">${esc(mi.moneda)}</span></h1>
+        <p class="sub">${esc(periodo.titulo)}</p></div></div>
+        <section class="panel"><p class="vacio">${esc(mi.nombre)} no tiene facturas ni BO en ${esc(periodo.titulo.replace('Año calendario ', ''))} y no hay hoja de ese año en el Excel.</p></section>`;
       bindFicha(v);
       return;
     }
 
+    const b = marca.bloque;
+    const c = b.calc;
+    const mon = marca.moneda;
     const y = c.ytd;
     const ytdTitulo = b.tipo === 'calendario'
       ? `Cumplimiento YTD${y.hasta ? ` (${Util.MESES_CORTOS[y.desde.mes].toLowerCase()}–${Util.MESES_CORTOS[y.hasta.mes].toLowerCase()})` : ''}`
@@ -541,15 +692,23 @@ const UI = (() => {
       <div class="kpi"><div class="kpi-k">${esc(titulo)} ${info(tip)}</div><div class="kpi-v">${valorHtml}</div>${extra ? `<div class="kpi-x">${extra}</div>` : ''}</div>`;
     const monto = v_ => `${fmt(v_)} <span class="mon">${esc(mon)}</span>`;
     const trimParcial = c.trims.find(t => t.estado === 'parcial');
+    const refTrim = q => (b.hoja ? `Equivale a ${Util.refHoja(b.hoja)}!${Util.colLetra(b.c0 + Util.LAYOUT.trimestres[q])}7 = ` : '');
+    const sinFcKpis = b.forecastPendiente
+      ? `${kpi('Forecast', '<span class="muted">Forecast pendiente</span>', textoPendiente(b))}
+         ${kpi('Cumplimiento anual', chip(null), textoPendiente(b))}`
+      : `${kpi('Forecast', '<span class="muted">sin forecast</span>', b.hoja ? `Fila 6 vacía o en 0 (${refTotal(marca, b, 6)}). No se calcula cumplimiento: se muestra "—", nunca 0%.` : `${modelo.textos.rotuloApp}: no hay forecast para este período. No se calcula cumplimiento: se muestra "—", nunca 0%.`)}
+         ${kpi('Cumplimiento anual', chip(null), 'Sin forecast: no hay cumplimiento ("—", nunca 0%).')}`;
+    const sinFcTrim = b.forecastPendiente ? 'Forecast pendiente: no se muestra el cumplimiento trimestral.' : 'Sin forecast: no hay cumplimiento trimestral.';
 
     v.innerHTML = `
       ${selector}
       <div class="encabezado-vista">
         <div>
           <h1>${esc(marca.nombre)} <span class="moneda-chip">${esc(mon)}</span></h1>
-          <p class="sub">${esc(b.titulo)} · hoja <code>"${esc(marca.hoja)}"</code>${b.tipo === 'fiscal' ? ` · columnas ${Util.colLetra(b.c0)}–${Util.colLetra(b.c0 + 17)}` : ''}${c.tieneForecast ? '' : ' · <strong>sin forecast</strong>: solo Facturación y BO'}</p>
+          <p class="sub">${esc(b.titulo)} · ${b.hoja ? `hoja <code>"${esc(b.hoja)}"</code>${b.tipo === 'fiscal' ? ` · columnas ${Util.colLetra(b.c0)}–${Util.colLetra(b.c0 + 17)}` : ''}` : `<strong>${esc(modelo.textos.rotuloApp)}</strong>`}${c.tieneForecast ? '' : b.forecastPendiente ? ' · <strong>forecast pendiente</strong>' : ' · <strong>sin forecast</strong>: solo Facturación y BO'}</p>
         </div>
       </div>
+      ${avisoBO(periodo)}
       ${renderVistaExcel(marca, b, c)}
       <div class="kpis">
         ${kpi('Facturación', monto(c.total.fact), origen(marca, b, 'fact'))}
@@ -559,7 +718,7 @@ const UI = (() => {
           ${kpi('Forecast anual', monto(c.total.fc), origen(marca, b, 'fc'))}
           ${kpi('Cumplimiento anual (Excel)', chip(c.total.cumpl), origen(marca, b, 'cumpl'), 'acumulado / 12 meses de forecast')}
           ${kpi(ytdTitulo, chip(y.cumpl), origen(marca, b, 'ytd'), `<span class="tag tag-app">calculada por la app</span>${y.hasta ? ` Fact+BO ${fmt(y.factbo)} / Fc ${fmt(y.fc)}` : ''}`)}
-        ` : kpi('Forecast', '<span class="muted">sin forecast</span>', `Fila 6 vacía o en 0 (${refTotal(marca, b, 6)}). No se calcula cumplimiento: se muestra "—", nunca 0%.`)}
+        ` : sinFcKpis}
       </div>
       ${renderConversion(marca, b)}
       <div class="grid-2">
@@ -572,15 +731,14 @@ const UI = (() => {
         <section class="panel">
           <div class="panel-h"><h2>Cumplimiento trimestral</h2>
             <p class="nota">Fact+BO del trimestre / Forecast del trimestre (fila 7).${trimParcial ? ` ${trimParcial.nombre} es <strong>parcial</strong>: el corte (${fmtFecha(modelo.corte)}) es anterior al fin del trimestre.` : ''}</p></div>
-          ${c.trims.some(t => t.cumpl != null) ? '<div class="chart-box" style="height:260px"><canvas id="ch-trim" aria-label="Gráfico de cumplimiento trimestral"></canvas></div>' : '<p class="vacio">Sin forecast: no hay cumplimiento trimestral.</p>'}
+          ${c.trims.some(t => t.cumpl != null) ? '<div class="chart-box" style="height:260px"><canvas id="ch-trim" aria-label="Gráfico de cumplimiento trimestral"></canvas></div>' : `<p class="vacio">${sinFcTrim}</p>`}
           <table class="tabla tabla-mini"><thead><tr><th>Trim.</th><th class="n">Fact+BO</th><th class="n">Forecast</th><th class="n">Cumpl.</th></tr></thead>
-          <tbody>${c.trims.map((t, q) => `<tr><td>${t.nombre}${t.estado === 'parcial' ? ' <span class="tag">parcial</span>' : t.estado === 'futuro' ? ' <span class="tag">futuro</span>' : ''}</td><td class="n">${fmt(t.factbo)}</td><td class="n">${t.fc > 0 ? fmt(t.fc) : '—'}</td><td class="n">${chip(t.cumpl, `Equivale a ${Util.refHoja(marca.hoja)}!${Util.colLetra(b.c0 + Util.LAYOUT.trimestres[q])}7 = Fact+BO ${t.nombre} / Forecast ${t.nombre}`)}</td></tr>`).join('')}</tbody></table>
+          <tbody>${c.trims.map((t, q) => `<tr><td>${t.nombre}${t.estado === 'parcial' ? ' <span class="tag">parcial</span>' : t.estado === 'futuro' ? ' <span class="tag">futuro</span>' : ''}</td><td class="n">${fmt(t.factbo)}</td><td class="n">${t.fc > 0 ? fmt(t.fc) : '—'}</td><td class="n">${chip(t.cumpl, b.forecastPendiente ? textoPendiente(b) : `${refTrim(q)}Fact+BO ${t.nombre} / Forecast ${t.nombre}`)}</td></tr>`).join('')}</tbody></table>
         </section>
       </div>
       ${renderCategorias(marca, b, c)}
       ${modelo.incluirDetalle ? `<section class="panel">
-        <div class="panel-h panel-h-fila"><div><h2>Backorder abierto</h2><p class="nota">Líneas con Cantidad pdte &gt; 0. Antigüedad en días a la fecha de corte de BO (${fmtFecha(modelo.bo.corte)}).</p></div>
-          <label class="check"><input type="checkbox" id="bo-fuera" ${estado.boFuera ? 'checked' : ''}> Incluir OC fuera del período</label></div>
+        <div class="panel-h"><h2>Backorder abierto</h2><p class="nota">Líneas con Cantidad pdte &gt; 0 de OC con fecha en ${esc(b.tipo === 'calendario' ? anioBloque(b) : b.titulo.replace('Año fiscal USA ', 'el año fiscal '))}. Antigüedad en días a la fecha de corte de BO (${fmtFecha(modelo.bo.corte)}).${notaBOOtrosAnios(marca, b)}</p></div>
         <div id="tabla-bo"></div>
       </section>
       <section class="panel">
@@ -590,7 +748,6 @@ const UI = (() => {
 
     bindFicha(v);
     if (modelo.incluirDetalle) {
-      $('#bo-fuera').addEventListener('change', e => { estado.boFuera = e.target.checked; renderTablaBO(marca, c); });
       renderTablaBO(marca, c);
       renderTablaFact(marca, c);
     }
@@ -605,11 +762,21 @@ const UI = (() => {
     }
   }
 
+  // BO pendiente de la marca en OC de otros años (del control de cuadre del índice).
+  function notaBOOtrosAnios(marca, b) {
+    if (b.tipo !== 'calendario') return '';
+    const cu = modelo.cuadre.find(x => x.clave === marca.clave);
+    if (!cu) return '';
+    const otros = Object.entries(cu.anios).filter(([a, x]) => Number(a) !== anioBloque(b) && Math.abs(x.bo) > 0.005);
+    return otros.length ? ` BO pendiente de OC de otros años: ${otros.map(([a, x]) => `${a}: ${fmt(x.bo)} ${marca.moneda}`).join(' · ')} (elige ese año arriba).` : '';
+  }
+
   /* ---------- Vista Excel: réplica de la hoja de marca ---------- */
   function renderVistaExcel(marca, b, c) {
     const vx = b.vista;
     if (!vx) return '';
-    const hoja = Util.refHoja(marca.hoja);
+    const hoja = b.hoja ? Util.refHoja(b.hoja) : null;
+    const pend = b.forecastPendiente;
     const corteIdx = modelo.corte ? modelo.corte.getFullYear() * 12 + modelo.corte.getMonth() : Infinity;
     const cols = vx.columnas;
     const futura = col => (col.tipo === 'mes' ? col.anio * 12 + col.mes > corteIdx
@@ -623,14 +790,15 @@ const UI = (() => {
     const sinFc = !c.tieneForecast;
 
     function tip(f, col, j) {
-      const ref = `${hoja}!${col.col}${f.fila}`;
+      const ref = hoja ? `${hoja}!${col.col}${f.fila}` : `Fila ${f.fila} · ${col.etiqueta}`;
+      if (pend && (f.clave === 'forecast' || f.clave === 'cumpl')) return `${ref} · ${textoPendiente(b)}`;
       let d;
       if (col.tipo === 'trim' && f.clave !== 'cumpl') d = `= ${mesesDeQ(col.q)}`;
       else if (col.tipo === 'total' && f.clave !== 'cumpl') d = '= Q1 + Q2 + Q3 + Q4';
       else if (f.clave === 'fact') d = `${fact}, ${periodo(col)}`;
       else if (f.clave === 'bo') d = `${bo}, ${periodoBO(col)}`;
       else if (f.clave === 'factbo') d = '= Facturación + Backorder (fila 3 + fila 4)';
-      else if (f.clave === 'forecast') d = f.derivado[j] ? `derivado: ${cols.find(x => x.tipo === 'trim' && x.q === Math.floor(col.i / 3)).etiqueta} / 3 (la celda del Excel está vacía)` : 'Input manual del Excel (fila 6)';
+      else if (f.clave === 'forecast') d = !hoja ? 'sin forecast (no hay hoja de este período en el Excel)' : f.derivado[j] ? `derivado: ${cols.find(x => x.tipo === 'trim' && x.q === Math.floor(col.i / 3)).etiqueta} / 3 (la celda del Excel está vacía)` : 'Input manual del Excel (fila 6)';
       else if (f.clave === 'cumpl') d = '= Fact+BO / Forecast (IFERROR(…;0) en el Excel; sin forecast = —)';
       else if (f.clave.endsWith('_total')) d = '= suma de las 4 categorías';
       else if (f.seccion === 'bo') d = `${bo}, Grupo=${f.etiqueta}, ${periodoBO(col)}`;
@@ -645,7 +813,8 @@ const UI = (() => {
         return `<td class="${cls}">${chip(sinFc && col.tipo === 'total' ? null : v, tip(f, col, j))}</td>`;
       }
       const der = f.derivado && f.derivado[j];
-      const txt = v == null ? '<span class="muted">—</span>' : der ? `<em class="der">${fmt(v)}</em>` : fmt(v);
+      // Sin hoja no hay forecast: "—" también en trimestres y total (en la hoja real son fórmulas que dan 0).
+      const txt = v == null || (!hoja && f.clave === 'forecast') ?'<span class="muted">—</span>' : der ? `<em class="der">${fmt(v)}</em>` : fmt(v);
       return `<td class="${cls}" data-tip="${esc(tip(f, col, j) + (der ? ' · derivado' : ''))}">${txt}</td>`;
     }
     const cabecera = (titulo, conPct) => `<tr class="vx-h"><th class="lbl" scope="col">${esc(titulo)}</th>${cols.map(col => {
@@ -653,15 +822,20 @@ const UI = (() => {
       return `<th scope="col" class="${clase(col)}">${esc(col.etiqueta)}${parcial ? '<br><span class="tag tag-parcial">parcial</span>' : ''}</th>`;
     }).join('')}<th scope="col" class="pct">${conPct ? '<abbr title="% participación (columna S del Excel)">% part.</abbr>' : ''}</th></tr>`;
     const filaHtml = f => `<tr class="vx-${f.clave}${f.clave.endsWith('_total') ? ' vx-total' : ''}"><th scope="row" class="lbl">${esc(f.etiqueta)}</th>${cols.map((col, j) => celda(f, col, j)).join('')}${'pct' in f
-      ? `<td class="pct" data-tip="${esc(`${hoja}!${vx.colParticipacion}${f.fila} · = Total de la fila / Total ${f.seccion === 'bo' ? 'Backorder (fila 4)' : 'Facturación (fila 3)'}`)}">${(f.seccion === 'bo' ? c.total.bo : c.total.fact) ? fmtPct(f.pct) : '<span class="muted">—</span>'}</td>`
+      ? `<td class="pct" data-tip="${esc(`${hoja ? `${hoja}!${vx.colParticipacion}${f.fila}` : '% participación'} · = Total de la fila / Total ${f.seccion === 'bo' ? 'Backorder (fila 4)' : 'Facturación (fila 3)'}`)}">${(f.seccion === 'bo' ? c.total.bo : c.total.fact) ? fmtPct(f.pct) : '<span class="muted">—</span>'}</td>`
       : '<td class="pct"></td>'}</tr>`;
     const seccion = s => vx.filas.filter(f => f.seccion === s).map(filaHtml).join('');
     const celdas = b.celdas || { n: 0, ok: 0 };
-    return `<section class="panel vista-excel">
+    const titulo = hoja ? `Vista Excel: hoja ${esc(b.hoja.trim())}` : 'Vista Excel';
+    const nota = hoja
+      ? `${esc(b.titulo)} · columnas ${Util.colLetra(b.c0 + 1)}–${vx.colParticipacion}. Mismos valores que la hoja del Excel, recalculados por generar_datos.py:
+          ${celdas.ok === celdas.n ? `<span class="ok-txt">✔ ${nf0.format(celdas.n)} celdas cuadran</span>` : `<span class="error-txt">✕ ${nf0.format(celdas.n - celdas.ok)} celdas no cuadran</span>`}.`
+      : `${esc(b.titulo)} · <span class="tag tag-app">${esc(modelo.textos.rotuloApp)}</span> Mismo formato que las hojas de marca, con la misma lógica; no hay celdas del Excel contra las que conciliar.`;
+    return `<section class="panel vista-excel${hoja ? '' : ' vx-app'}">
       <div class="panel-h panel-h-fila"><div>
-        <h2>Vista Excel: hoja ${esc(marca.hoja.trim())} <span class="moneda-chip">${esc(marca.moneda)}</span></h2>
-        <p class="nota">${esc(b.titulo)} · columnas ${Util.colLetra(b.c0 + 1)}–${vx.colParticipacion}. Mismos valores que la hoja del Excel, recalculados por generar_datos.py:
-          ${celdas.ok === celdas.n ? `<span class="ok-txt">✔ ${nf0.format(celdas.n)} celdas cuadran</span>` : `<span class="error-txt">✕ ${nf0.format(celdas.n - celdas.ok)} celdas no cuadran</span>`}.
+        <h2>${titulo} <span class="moneda-chip">${esc(marca.moneda)}</span></h2>
+        <p class="nota">${nota}
+          ${pend ? `<strong>Forecast pendiente:</strong> la hoja tiene forecast cargado, pero no es el definitivo; no se muestran el forecast ni el cumplimiento.` : ''}
           Pasa el cursor sobre una celda para ver su origen.</p></div>
         <button type="button" class="btn-sec" id="vx-copiar">Copiar tabla</button>
       </div>
@@ -680,12 +854,12 @@ const UI = (() => {
     const vx = b.vista;
     const num = v => (v == null ? '' : String(Math.round(v * 1e6) / 1e6).replace('.', ','));
     const pct = v => (v == null ? '' : `${String(Math.round(v * 1e6) / 1e4).replace('.', ',')}%`);
-    const lineas = [`Vista Excel: hoja ${marca.hoja.trim()} (${marca.moneda}) · ${b.titulo}`];
+    const lineas = [`Vista Excel: ${b.hoja ? `hoja ${b.hoja.trim()}` : modelo.textos.rotuloApp} (${marca.moneda}) · ${b.titulo}${b.forecastPendiente ? ' · forecast pendiente' : ''}`];
     const cab = t => [t, ...vx.columnas.map(c => c.etiqueta), t === 'Item' ? '' : '% participación'].join('\t');
     for (const [s, titulo] of [['principal', 'Item'], ['bo', 'Backorder por categoría'], ['fact', 'Facturación por categoría']]) {
       lineas.push(cab(titulo));
       for (const f of vx.filas.filter(x => x.seccion === s)) {
-        const vals = f.valores.map((v, j) => (f.clave === 'cumpl' ? (vx.columnas[j].tipo === 'mes' ? '' : pct(v)) : num(v)));
+        const vals = f.valores.map((v, j) => (!b.hoja && f.clave === 'forecast' ? '' : f.clave === 'cumpl' ? (vx.columnas[j].tipo === 'mes' ? '' : pct(v)) : num(v)));
         lineas.push([f.etiqueta, ...vals, 'pct' in f ? pct(f.pct) : ''].join('\t'));
       }
     }
@@ -710,8 +884,14 @@ const UI = (() => {
   }
 
   function bindFicha(v) {
-    $('#sel-marca', v).addEventListener('change', e => { estado.marca = e.target.value; estado.bloque = 0; renderVista(); });
-    $$('[data-bloque]', v).forEach(btn => btn.addEventListener('click', () => { estado.bloque = +btn.dataset.bloque; renderVista(); }));
+    $('#sel-marca', v).addEventListener('change', e => { estado.marca = e.target.value; renderVista(); });
+    $$('[data-modo]', v).forEach(btn => btn.addEventListener('click', () => {
+      estado.modo = btn.dataset.modo;
+      if (estado.modo === 'fiscal') estado.fiscal = fiscalPorDefecto(estado.marca, estado.anio);
+      renderVista();
+    }));
+    const selF = $('#sel-fiscal', v);
+    if (selF) selF.addEventListener('change', e => { estado.fiscal = e.target.value; renderVista(); });
   }
 
   function tablaMensualAccesible(c, mon) {
@@ -722,7 +902,7 @@ const UI = (() => {
   }
 
   function renderConversion(marca, b) {
-    if (!marca.convierte) return '';
+    if (!b.convierte) return '';
     const filas = b.conversion.map(f => ({ ...f, etiqueta: f.base }));
     const hayEnPeriodo = filas.some(f => f.convertido);
     const pares = Object.entries(modelo.parametros.pares);
@@ -744,10 +924,11 @@ const UI = (() => {
     const barra = (v_, clase) => `<span class="cat-bar"><span class="${clase}" style="width:${Math.abs(v_) / max * 100}%"></span></span>`;
     const raw = obj => Object.entries(obj).map(([k, v_]) => `${k}: ${fmt(v_)}`).join(' · ');
     const T = Util.colLetra(b.c0 + Util.LAYOUT.total);
+    const eq = fila => (b.hoja ? `Equivale a ${Util.refHoja(b.hoja)}!${T}${fila}` : `Fila ${fila} · ${modelo.textos.rotuloApp}`);
     const filaCat = (k, i) => {
       const sin = k === modelo.sinCategoria;
-      const tipF = sin ? `Valores de "Categoria" fuera de las 4 estándar: ${raw(c.rawF) || 'ninguno'}.\nNo existe en la hoja (no suma en la fila 23).` : `Equivale a ${Util.refHoja(marca.hoja)}!${T}${19 + i}`;
-      const tipB = sin ? `Valores de "Grupo" fuera de las 4 estándar: ${raw(c.rawB) || 'ninguno'}.\nNo existe en la hoja (no suma en la fila 15).` : `Equivale a ${Util.refHoja(marca.hoja)}!${T}${11 + i}`;
+      const tipF = sin ? `Valores de "Categoria" fuera de las 4 estándar: ${raw(c.rawF) || 'ninguno'}.\nNo existe en la hoja (no suma en la fila 23).` : eq(19 + i);
+      const tipB = sin ? `Valores de "Grupo" fuera de las 4 estándar: ${raw(c.rawB) || 'ninguno'}.\nNo existe en la hoja (no suma en la fila 15).` : eq(11 + i);
       return `<tr class="${sin ? 'sin-cat' : ''}"><th scope="row">${esc(k)}</th>
         <td class="n" data-tip="${esc(tipF)}">${fmt(c.catF[k])}</td><td class="n muted">${totF ? fmtPct(c.catF[k] / totF) : '—'}</td><td class="bar-cel">${barra(c.catF[k], 'cb-f')}</td>
         <td class="n" data-tip="${esc(tipB)}">${fmt(c.catB[k])}</td><td class="n muted">${totB ? fmtPct(c.catB[k] / totB) : '—'}</td><td class="bar-cel">${barra(c.catB[k], 'cb-b')}</td></tr>`;
@@ -759,7 +940,7 @@ const UI = (() => {
         <thead><tr><th>Categoría</th><th class="n">Facturación</th><th class="n">%</th><th></th><th class="n">Backorder</th><th class="n">%</th><th></th></tr></thead>
         <tbody>${cats.map(filaCat).join('')}</tbody>
         <tfoot>
-          <tr><th scope="row">Total 4 categorías</th><td class="n" data-tip="${esc(`Equivale a ${Util.refHoja(marca.hoja)}!${T}23`)}">${fmt(s4(c.catF))}</td><td></td><td></td><td class="n" data-tip="${esc(`Equivale a ${Util.refHoja(marca.hoja)}!${T}15`)}">${fmt(s4(c.catB))}</td><td></td><td></td></tr>
+          <tr><th scope="row">Total 4 categorías</th><td class="n" data-tip="${esc(eq(23))}">${fmt(s4(c.catF))}</td><td></td><td></td><td class="n" data-tip="${esc(eq(15))}">${fmt(s4(c.catB))}</td><td></td><td></td></tr>
           <tr><th scope="row">Total general</th><td class="n">${fmt(totF)}</td><td></td><td></td><td class="n">${fmt(totB)}</td><td></td><td></td></tr>
         </tfoot>
       </table></div></section>`;
@@ -895,8 +1076,7 @@ const UI = (() => {
 
   function renderTablaBO(marca, c) {
     const corte = modelo.bo.corte ? Util.soloDia(modelo.bo.corte) : null;
-    const base = estado.boFuera ? marca.boTodas : c.filasB;
-    const filas = base.filter(r => r.cantidad > 0);
+    const filas = c.filasB.filter(r => r.cantidad > 0);
     const antig = r => (corte ? Math.round((corte - Util.soloDia(r.fecha)) / 864e5) : null);
     tablaDatos($('#tabla-bo'), {
       titulo: 'backorder', csv: archivoSeguro(`BO_abiertas_${marca.nombre}`), filas,
@@ -941,46 +1121,69 @@ const UI = (() => {
     const v = $('#vista-conciliacion');
     const r = modelo.resumen;
     const icono = { ok: '✔', info: 'ℹ', aviso: '!', error: '✕' };
-    const valorCel = it => (it.excelNoNumerico ? '<span class="error-txt">no numérica</span>' : it.excelVacia ? '<span class="muted">vacía</span>' : it.tipo === 'pct' ? fmtPct(it.excel) : fmt(it.excel));
+    const valorCel = it => (it.oculto ? '<span class="muted">no se publica</span>' : it.excelNoNumerico ? '<span class="error-txt">no numérica</span>' : it.excelVacia ? '<span class="muted">vacía</span>' : it.tipo === 'pct' ? fmtPct(it.excel) : fmt(it.excel));
     const fmtDif = (it) => {
       if (it.ok) return '<span class="ok-txt">✔</span>';
       if (it.dif == null || !Number.isFinite(it.dif)) return '<span class="error-txt">✕ celda no numérica</span>';
       return `<span class="error-txt">✕ ${it.tipo === 'pct' ? `${it.dif > 0 ? '+' : ''}${nf.format(it.dif * 100)} pp` : `${it.dif > 0 ? '+' : ''}${fmt(it.dif)}`}</span>`;
     };
-    const bloquesHtml = modelo.marcas.map(m => {
-      const items = m.bloques.flatMap(b => b.conc);
-      const nCeldas = m.bloques.reduce((s, b) => s + (b.celdas ? b.celdas.n : 0), 0);
-      const dif = items.filter(i => !i.ok).length + m.bloques.reduce((s, b) => s + (b.celdas ? b.celdas.n - b.celdas.ok : 0), 0);
-      const erroresMarca = modelo.problemas.filter(p => p.marca === m.nombre && p.nivel !== 'ok');
-      if (estado.soloDif && !dif && !erroresMarca.length && m.bloques.every(b => b.calc)) return '';
+    // Períodos sin hoja (calculados por la app), por marca
+    const sinHoja = nombre => [
+      ...modelo.anios.filter(a => a.marcas.includes(nombre) && !a.conHoja.includes(nombre)).map(a => String(a.anio)),
+      ...modelo.fiscales.filter(f => f.marcas.includes(nombre) && !f.conHoja.includes(nombre)).map(f => `fiscal ${f.etiqueta}`),
+    ];
+    const porMarca = [];
+    modelo.conciliacion.forEach(x => {
+      let g = porMarca.find(p => p.clave === x.clave);
+      if (!g) porMarca.push(g = { clave: x.clave, nombre: x.marca, moneda: x.moneda, bloques: [] });
+      g.bloques.push(x);
+    });
+    const bloquesHtml = porMarca.map(m => {
+      const nCeldas = m.bloques.reduce((s, b) => s + b.celdas.n, 0);
+      const dif = m.bloques.reduce((s, b) => s + b.conc.filter(i => !i.ok).length + (b.celdas.n - b.celdas.ok), 0);
+      if (estado.soloDif && !dif) return '';
+      const app = sinHoja(m.nombre);
       return `<section class="panel conc-marca">
-        <div class="panel-h panel-h-fila"><h2>${esc(m.nombre)} <span class="muted">· hoja "${esc(m.hoja)}" · ${esc(m.moneda)}</span></h2>
+        <div class="panel-h panel-h-fila"><h2>${esc(m.nombre)} <span class="muted">· ${esc(m.moneda)}</span></h2>
           <span class="chip ${dif ? 'chip-rojo' : 'chip-verde'}">${dif ? `✕ ${dif} con diferencia` : `✔ ${nf0.format(nCeldas)}/${nf0.format(nCeldas)} celdas`}</span></div>
-        ${erroresMarca.map(p => `<p class="problema problema-${p.nivel}"><span aria-hidden="true">${icono[p.nivel]}</span> ${esc(p.titulo)}${p.detalle ? `<br><span class="muted">${esc(p.detalle)}</span>` : ''}</p>`).join('')}
-        ${m.bloques.map(b => !b.calc ? `<p class="error-txt">Bloque ${esc(b.tipo)}: ${esc(b.errores.join(' '))}</p>` : `
-          <h3>${esc(b.titulo)}</h3>
-          <p class="nota conc-celdas">${b.celdas ? (b.celdas.ok === b.celdas.n
+        ${app.length ? `<p class="nota"><span class="tag tag-app">app</span> ${esc(modelo.textos.rotuloApp)}: ${esc(app.join(' · '))}.</p>` : ''}
+        ${m.bloques.map(b => `
+          <h3>${esc(b.titulo)} · hoja "${esc(b.hoja)}"${b.forecastPendiente ? ' <span class="tag" data-tip="El forecast de este año aún no es el definitivo: la celda se concilia, pero su valor no se publica.">forecast pendiente</span>' : ''}</h3>
+          <p class="nota conc-celdas">${b.celdas.ok === b.celdas.n
             ? `<span class="ok-txt">✔ ${nf0.format(b.celdas.n)}/${nf0.format(b.celdas.n)} celdas</span> de la hoja cuadran (filas 3–7, 11–15 y 19–23, columnas ${Util.colLetra(b.c0 + 1)}–${Util.colLetra(b.c0 + 18)}). Resumen:`
-            : `<span class="error-txt">✕ ${nf0.format(b.celdas.n - b.celdas.ok)} de ${nf0.format(b.celdas.n)} celdas no cuadran:</span> ${b.celdas.fallas.map(x => esc(x.celda)).join(', ')}`) : ''}</p>
+            : `<span class="error-txt">✕ ${nf0.format(b.celdas.n - b.celdas.ok)} de ${nf0.format(b.celdas.n)} celdas no cuadran:</span> ${b.celdas.fallas.map(x => esc(x.celda)).join(', ')}`}</p>
           <div class="tabla-wrap"><table class="tabla tabla-conc">
             <thead><tr><th>Concepto</th><th>Celda</th><th class="n">Excel (cache)</th><th class="n">Recalculado app</th><th class="n">Resultado</th></tr></thead>
             <tbody>${b.conc.filter(it => !estado.soloDif || !it.ok).map(it => `<tr class="${it.ok ? '' : 'fila-dif'}">
               <td data-l="Concepto">${esc(it.concepto)}${it.nota ? ` ${info(it.nota)}` : ''}</td>
               <td data-l="Celda"><code>${esc(it.celda)}</code></td>
               <td data-l="Excel" class="n">${valorCel(it)}</td>
-              <td data-l="App" class="n">${it.app == null ? '—' : it.tipo === 'pct' ? fmtPct(it.app) : fmt(it.app)}</td>
+              <td data-l="App" class="n">${it.oculto ? '<span class="muted">no se publica</span>' : it.app == null ? '—' : it.tipo === 'pct' ? fmtPct(it.app) : fmt(it.app)}</td>
               <td data-l="Resultado" class="n">${fmtDif(it)}</td></tr>`).join('')}</tbody>
           </table></div>`).join('')}
       </section>`;
     }).join('');
-    const globales = modelo.problemas.filter(p => !p.marca || p.nivel === 'ok');
+    const anios = modelo.anios.map(a => String(a.anio));
+    const nOk = modelo.cuadre.filter(c => c.ok).length;
+    const cuadreHtml = `<section class="panel">
+      <div class="panel-h"><h2>Control de cuadre ${nOk === modelo.cuadre.length ? '<span class="chip chip-verde">✔ cuadra</span>' : '<span class="chip chip-rojo">✕ no cuadra</span>'}</h2>
+        <p class="nota">Por marca, la suma de los años (${esc(anios[0])}–${esc(anios[anios.length - 1])}) es igual al total de la base, en facturación y en BO. Montos en la moneda de cada marca.</p></div>
+      <div class="tabla-wrap"><table class="tabla tabla-mini tabla-cuadre">
+        <thead><tr><th>Marca</th>${anios.map(a => `<th class="n">Fact. ${esc(a)}</th>`).join('')}<th class="n">Σ años</th><th class="n">Base</th><th class="n">BO Σ años</th><th class="n">BO base</th><th></th></tr></thead>
+        <tbody>${modelo.cuadre.map(c => `<tr>
+          <td data-l="Marca">${esc(c.marca)} <span class="muted">${esc(c.moneda)}</span></td>
+          ${anios.map(a => `<td data-l="Fact. ${esc(a)}" class="n">${c.anios[a] ? fmt(c.anios[a].fact) : '<span class="muted">—</span>'}</td>`).join('')}
+          <td data-l="Σ años" class="n"><strong>${fmt(c.sumaFact)}</strong></td><td data-l="Base" class="n">${fmt(c.baseFact)}</td>
+          <td data-l="BO Σ años" class="n"><strong>${fmt(c.sumaBO)}</strong></td><td data-l="BO base" class="n">${fmt(c.baseBO)}</td>
+          <td>${c.ok ? '<span class="ok-txt">✔</span>' : '<span class="error-txt">✕</span>'}</td></tr>`).join('')}</tbody>
+      </table></div></section>`;
     v.innerHTML = `
       <div class="encabezado-vista"><div>
         <h1>Conciliación</h1>
-        <p class="sub">Resultado de generar_datos.py: lo recalculado desde las BBDD contra los valores cacheados de cada hoja de marca visible. Si algo no cuadra, el script no publica el JSON. Tolerancia: ${fmt(modelo.tolerancia.monto)} en montos y ${nfTC.format(modelo.tolerancia.pct)} en % (${nf.format(modelo.tolerancia.pct * 100)} pp).</p>
+        <p class="sub">Resultado de generar_datos.py: lo recalculado desde las BBDD contra los valores cacheados de cada hoja de marca visible (todas las hojas de todos los años; no depende del año elegido). Los años sin hoja se calculan con la misma lógica y entran en el control de cuadre. Si algo no cuadra, el script no publica los datos. Tolerancia: ${fmt(modelo.tolerancia.monto)} en montos y ${nfTC.format(modelo.tolerancia.pct)} en % (${nf.format(modelo.tolerancia.pct * 100)} pp).</p>
       </div></div>
       <div class="stats">
-        <div class="stat"><span class="stat-v">${nf0.format(r.comparaciones)}</span><span class="stat-k">celdas comparadas</span></div>
+        <div class="stat"><span class="stat-v">${nf0.format(r.comparaciones)}</span><span class="stat-k">celdas comparadas (${nf0.format(r.bloquesConHoja)} bloques con hoja)</span></div>
         <div class="stat"><span class="stat-v ok-txt">✔ ${nf0.format(r.ok)}</span><span class="stat-k">cuadran</span></div>
         <div class="stat"><span class="stat-v ${r.diferencias ? 'error-txt' : ''}">${r.diferencias ? '✕ ' : ''}${nf0.format(r.diferencias)}</span><span class="stat-k">con diferencia</span></div>
         <div class="stat"><span class="stat-v ${r.errores ? 'error-txt' : ''}">${nf0.format(r.errores)}</span><span class="stat-k">errores de datos</span></div>
@@ -988,8 +1191,9 @@ const UI = (() => {
       </div>
       <section class="panel">
         <div class="panel-h"><h2>Validaciones de datos</h2></div>
-        <ul class="problemas">${[...globales, ...modelo.problemas.filter(p => p.marca && p.nivel !== 'ok')].map(p => `<li class="problema problema-${p.nivel}"><span class="pi" aria-hidden="true">${icono[p.nivel]}</span><div>${esc(p.titulo)}${p.detalle ? `<div class="muted det">${esc(p.detalle)}</div>` : ''}</div></li>`).join('')}</ul>
+        <ul class="problemas">${modelo.problemas.map(p => `<li class="problema problema-${p.nivel}"><span class="pi" aria-hidden="true">${icono[p.nivel]}</span><div>${esc(p.titulo)}${p.detalle ? `<div class="muted det">${esc(p.detalle)}</div>` : ''}</div></li>`).join('')}</ul>
       </section>
+      ${cuadreHtml}
       <div class="panel-h-fila filtros"><label class="check"><input type="checkbox" id="solo-dif" ${estado.soloDif ? 'checked' : ''}> Mostrar solo diferencias</label></div>
       <div class="conc-grid">${bloquesHtml || '<p class="vacio">No hay diferencias. Todo cuadra con el Excel. ✔</p>'}</div>`;
     $('#solo-dif').addEventListener('change', e => { estado.soloDif = e.target.checked; renderConciliacion(); });
